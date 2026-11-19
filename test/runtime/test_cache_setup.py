@@ -1993,10 +1993,19 @@ def _receive_pool_env(monkeypatch, slots, slot_mb):
 def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
     monkeypatch, rank, probe, mode, active, external, pool
 ) -> None:
+    """Run communication preparation before sizing the receive-pool reservation.
+
+    A real single-rank mapping supplies the execution groups. Only the Gloo
+    handle is stubbed: this budget test performs no cross-rank reduction.
+    """
     from tokenspeed.runtime.execution import device, factory
+    from tokenspeed.runtime.layers.attention import utils as attention_utils
 
     _receive_pool_env(monkeypatch, 16, 256)
     _fake_around_the_budget(monkeypatch, lambda: 60 << 30)
+    monkeypatch.setattr(
+        attention_utils.pg_manager, "get_process_group", lambda backend, group: None
+    )
     target = SimpleNamespace(
         model=object(),
         prepare_multimodal_runtime=lambda: None,
@@ -2015,18 +2024,15 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
         enable_memory_saver=False,
         gpu_memory_utilization=0.9,
         device="cuda",
-        mapping=SimpleNamespace(
-            world_size=1,
-            world_group=None,
-            is_first_pp_rank=True,
-            attn=SimpleNamespace(has_kvp=False),
-        ),
+        mapping=Mapping(rank=0, world_size=1),
     )
     with pytest.raises(_Sized) as sized:
         device.build_device_side(
             server_args=server_args,
             model_config=SimpleNamespace(
-                is_multimodal=True, is_multimodal_active=active
+                dtype=torch.bfloat16,
+                is_multimodal=True,
+                is_multimodal_active=active,
             ),
             draft_model_config=None,
             gpu_id=0,

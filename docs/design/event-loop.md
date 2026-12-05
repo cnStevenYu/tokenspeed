@@ -814,7 +814,7 @@ Consequences:
 
 ## Principle 3: scheduler feedback is explicit and centralized
 
-The scheduler advances at three explicit points in `EventLoop` — never hidden
+The scheduler advances at four explicit points in `EventLoop` — never hidden
 inside a subsystem. Helpers RETURN their events, or push them into the round's
 `events` list. Reading `EventLoop` must reveal every point where the
 scheduler's state advances, and why:
@@ -832,9 +832,14 @@ scheduler's state advances, and why:
   it, right before the plan, in `shared_l2_round`, which `round_with` calls
   (`apply_shared_l2_answers`, one call). An answer is not an event: the proxy
   blocks it creates go back to the pool's client.
-* **Tail of the round** — forward results and PD transfer events, funneled
-  through the round's single `events` list, through `advance`; all events
-  must advance before the *next* round plans.
+* **Before planning** — in an active round the replica polls PD once and
+  applies its agreed transfer events together, after Host/storage ACKs.
+  A destination or completed transfer already visible at this point is
+  usable by this round's plan. The transfer poll releases the scheduler
+  guard so peer RPCs can progress.
+* **Tail of the round** — forward results and aborts, funneled through the
+  round's single `events` list, through `advance`. They advance before
+  the next round polls transfers or plans.
 * **Peer holder synchronization** — in coordinated mode, after a lock-release
   window where `ts-peer-servicer` may have answered `Lookup`/`Pin`/`Release`
   RPCs (`warm_up`, `gate()` when single-member with no in-flight forward or

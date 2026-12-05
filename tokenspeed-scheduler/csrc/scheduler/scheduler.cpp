@@ -968,8 +968,16 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // Boundary publications of live requests: their owners hold the pages,
         // and the ticket pins them until the ACK, so the copy stays off the
         // forward's critical path.
-        if (auto store =
-                tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication)) {
+        // Bound the cost of optional mirrors and their source pins. Drain
+        // after required admissions so publication cannot hold up choosing
+        // this round's work or reserve pages ahead of a waiting request.
+        constexpr std::size_t candidates_per_round = 2048;
+        constexpr std::size_t blocks_in_flight = 4096;
+        auto store =
+            buffersLocalHostStores()
+                ? tier_transfers_.StartOptionalStores(candidates_per_round, blocks_in_flight)
+                : tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
+        if (store) {
             write_back_operations.push_back(std::move(*store));
         }
     }

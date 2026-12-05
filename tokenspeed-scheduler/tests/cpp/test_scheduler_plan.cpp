@@ -82,6 +82,43 @@ TEST_F(AdmissionPromptHashSuite, AQueuedAdmissionSeesCachePublishedSinceItsPrevi
     EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
 }
 
+class GdsPromptLoadSuite : public KimiFourGroupSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        auto cfg = KimiFourGroupSuite::MakeConfig();
+        cfg.prefix_granularity = 1024;
+        cfg.cache_groups[0].block_granularity = cfg.prefix_granularity;
+        cfg.max_scheduled_tokens = 16384;
+        cfg.prefix_cache_evict_policy = "gds";
+        cfg.prefix_cache_gds_prefill_cost = std::array<double, 2>{0.25, 0};
+        return cfg;
+    }
+};
+
+TEST_F(GdsPromptLoadSuite, QueuedLongPromptReportsCacheHitBeforeAdmission) {
+    Submit(RequestSpec{.request_id = "seed", .tokens = MakeTokens(8191, 1)});
+    PlanOnce();
+    SendForwardDone("seed", {8192});
+    SendFinish("seed");
+    PlanOnce();
+
+    Submit(RequestSpec{.request_id = "queued", .tokens = MakeTokens(8193, 1)});
+    // The sampled token has not run through the model: State still ends at 8191.
+    EXPECT_EQ(scheduler_->PendingPrefillTokens(), 2);
+    EXPECT_EQ(scheduler_->WaitingSize(), 1u);
+
+    const auto plan = PlanOnce();
+    bool admitted = false;
+    for (const auto& operation : plan.Operations()) {
+        if (const auto* batch = std::get_if<ForwardBatch>(&operation)) {
+            EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"queued"}));
+            EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{8191}));
+            admitted = true;
+        }
+    }
+    EXPECT_TRUE(admitted);
+}
+
 class LoadBackViaCacheTestSuite : public SchedulerTestSuite {
 protected:
     SchedulerConfig MakeConfig() override {

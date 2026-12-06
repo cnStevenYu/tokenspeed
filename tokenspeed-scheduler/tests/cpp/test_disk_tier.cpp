@@ -1659,7 +1659,7 @@ TEST_F(DiskTierKvEventsTest, SaturatedDiskCreditsDeferRetryUntilInFlightOperatio
     EXPECT_FALSE(batch->request_ids.empty());
 }
 
-TEST(DiskTierTest, DeviceOnlyAuxiliaryRowsCannotCompleteAHostSuffix) {
+TEST(DiskTierTest, DeviceAuxiliaryRowsCompleteAJointHostHit) {
     for (const auto kind : {AttnKind::kState, AttnKind::kSlidingWindow}) {
         SCOPED_TRACE(static_cast<int>(kind));
         auto specs = FullAndState();
@@ -1686,9 +1686,10 @@ TEST(DiskTierTest, DeviceOnlyAuxiliaryRowsCannotCompleteAHostSuffix) {
         auxiliary.group_id = 1;
         cache.EvictFromHost(std::span{&auxiliary, 1});
         ASSERT_TRUE(cache.coordinator.Store().Groups()[1].Index().Contains(cache.device, auxiliary));
-        const bool recovers = kind == AttnKind::kState;
-        EXPECT_EQ(cache.coordinator.GetBoundaryEventStatus(tip, 0, /*disk_enabled=*/true).host_publishable, recovers);
-        EXPECT_EQ(cache.HostHitTokens(prompt) == static_cast<std::int32_t>(prompt.tokens.size()), recovers);
+        // The missing history comes from Host; exact State or window rows can
+        // independently remain on Device at the same logical boundary.
+        EXPECT_TRUE(cache.coordinator.GetBoundaryEventStatus(tip, 0, /*disk_enabled=*/true).host_publishable);
+        EXPECT_EQ(cache.HostHitTokens(prompt), static_cast<std::int32_t>(prompt.tokens.size()));
     }
 }
 
@@ -2197,6 +2198,30 @@ DiskConfig GdsDiskLimits() {
 void ConfigureDiskGds(DiskTierCache& cache) {
     cache.coordinator.ConfigureEviction(
         PrefixCacheEvictionConfig::Gds(PrefillCost{1, 0}, std::vector<double>(cache.coordinator.NumGroups(), 0.01)));
+}
+
+TEST(DiskTierTest, BoundaryEventsAgreeWithAMixedDeviceHostDeviceRoute) {
+    DiskTierCache cache(FullAndState(), 16);
+    ConfigureDiskGds(cache);
+    const Prompt prompt(3, 108);
+    auto tables = cache.OnDevice(prompt);
+    cache.coordinator.Free(tables);
+
+    const CacheKey middle{.group_id = 0, .content_hash = ContentHash{prompt.hashes[1]}};
+    auto host_copy = cache.coordinator.Host().AcquireHostBlock(0, 0);
+    ASSERT_TRUE(host_copy);
+    cache.coordinator.Host().CacheHostBlock(host_copy, middle, std::nullopt);
+    host_copy.reset();
+    const auto location = cache.coordinator.Store().LocationOf(cache.device, 0, middle);
+    ASSERT_TRUE(location);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache.coordinator, 0, *location,
+                                                           &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+
+    EXPECT_EQ(cache.HostHitTokens(prompt), 12);
+    const auto status = cache.coordinator.GetBoundaryEventStatus(
+        CacheKey{.content_hash = ContentHash{prompt.hashes.back()}}, 0, /*disk_enabled=*/true);
+    EXPECT_TRUE(status.device_publishable);
+    EXPECT_FALSE(status.disk_publishable);
 }
 
 TEST(DiskTierTest, IncrementalBoundaryRoutesAgreeWithRebuild) {

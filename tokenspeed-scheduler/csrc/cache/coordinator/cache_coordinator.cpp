@@ -475,12 +475,38 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
             if (!valid || !state_covered[lower_tier]) return false;
             return ResolveRecoveryRanges(
                        store_, node.boundary_tokens, /*allow_host=*/true, /*include_state=*/false,
-                       [&](std::size_t group, std::int32_t first, std::int32_t end, CacheTier tier) {
+                       [&](std::size_t group, std::int32_t first, std::int32_t end, RecoveryScan scan) {
                            if (first >= end) return end;
                            const auto per_page = blocks_per_page[group];
                            const auto full_blocks = full_pages * per_page;
                            const auto full_end = std::min(end, full_blocks);
-                           const auto medium = tier == CacheTier::kDevice ? BoundaryTree::kDevice : lower_tier;
+                           if (scan == RecoveryScan::kWithoutDevice) {
+                               // A lower-tier run ends at the next readable Device block.
+                               auto next_device = end;
+                               for (auto block = std::max(first, full_blocks); block < end; ++block) {
+                                   if (CoversTier(routes.groups[group].local_mask[block - full_blocks],
+                                                  BoundaryTree::kDevice)) {
+                                       next_device = block;
+                                       break;
+                                   }
+                               }
+                               auto page_end = full_blocks;
+                               for (auto* current = full; page_end > first; current = current->parent) {
+                                   if constexpr (TrackStats) ++stats->ancestor_steps;
+                                   const auto page_first = page_end - per_page;
+                                   const auto& local = current->routes.groups[group].local_mask;
+                                   for (auto block = std::max(first, page_first); block < std::min(full_end, page_end);
+                                        ++block) {
+                                       if (CoversTier(local[block - page_first], BoundaryTree::kDevice)) {
+                                           next_device = block;
+                                           break;
+                                       }
+                                   }
+                                   page_end = page_first;
+                               }
+                               return next_device;
+                           }
+                           const auto medium = scan == RecoveryScan::kDevice ? BoundaryTree::kDevice : lower_tier;
                            if (first < full_end) {
                                const auto& summary = full->routes.groups[group];
                                if (medium == BoundaryTree::kDevice && first == 0) {
@@ -718,10 +744,12 @@ void CacheCoordinator::recordDeviceHits(std::span<const CacheKey> keys, std::spa
 CacheCoordinator::AcquiredPrefix CacheCoordinator::acquirePrefix(PrefixProbe&& probe, std::uint64_t access_epoch) {
     ProfileSpan profile_span{"CacheCoordinator::acquirePrefix"};
     AcquiredPrefix out;
-    // The Host floor is the Device's full-page coverage: the Host's KV pages
-    // start there (a Device KV tail means the Host holds none, only State
-    // checkpoints at the tail).
+    // Host masks start at the first page containing a Host KV source. Later
+    // Device slots retain their absolute positions and may overlap that span.
     const std::int32_t device_full_tokens = probe.device.full_page_tokens;
+    if (probe.device.tail) {
+        for (const auto& keys : probe.device.tail->group_keys) out.device_tail_groups.push_back(!keys.empty());
+    }
     // A hit keeps its tail young under the per-prior cap.
     for (const PrefixProbe::Tier* tier : {&probe.device, &probe.host}) {
         if (tier->tail && tier->tail->tail_tokens > 0) {
@@ -783,6 +811,7 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
     // State checkpoint or tail paired with a Host KV suffix (split_tokens == 0);
     // the Host suffix's hits follow them in the table.
     const bool device_claims = !probe.device.per_group.empty();
+    const auto host_floor = probe.device.full_page_tokens;
     out.access_epoch = history_.IssueAccessEpoch();
     AcquiredPrefix acquired = acquirePrefix(std::move(probe), out.access_epoch);
     const auto exported = [&](std::size_t i, std::int32_t slot, CacheTier tier, CacheBlockRef block) {
@@ -821,7 +850,7 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
             }
         };
         export_tier(device_blocks, CacheTier::kDevice, 0);
-        export_tier(host_blocks, CacheTier::kHost, static_cast<std::int32_t>(device_blocks.size()));
+        export_tier(host_blocks, CacheTier::kHost, host_floor / store_.Geometry()[i].BlockGranularity());
     }
     return out;
 }

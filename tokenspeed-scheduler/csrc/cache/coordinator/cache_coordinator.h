@@ -595,6 +595,7 @@ private:
     std::vector<ContentHash> refreshBoundaryRoutesForTest(bool disk_enabled, BoundaryRouteRefreshStats& stats);
 
     struct AcquiredPrefix {
+        std::vector<bool> device_tail_groups;
         CoordinatorMatch device;
         CoordinatorMatch host;
         // The D role's claimed prompt-end checkpoint per State group (empty

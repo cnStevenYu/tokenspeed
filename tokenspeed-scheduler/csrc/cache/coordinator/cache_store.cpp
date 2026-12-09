@@ -240,9 +240,9 @@ CacheBlockRef CacheStore::AcquireHostCachedBlock(const CacheKey& key) const {
     return groups_[key.group_id].Index().Find(*host_pool_, key);
 }
 
-std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::size_t group_index,
-                                                                         const CompletedPages& completed) const {
-    std::vector<PublishedRange> ranges;
+std::vector<CacheStore::PublicationSlots> CacheStore::CompletedSlotRanges(std::size_t group_index,
+                                                                          const CompletedPages& completed) const {
+    std::vector<PublicationSlots> ranges;
     if (GroupIsReplayable(static_cast<std::int32_t>(group_index))) {
         return ranges;
     }
@@ -254,19 +254,12 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
         completed.tail && completed.owner_tail != OwnerTail::kKept
             ? TailBlocksFor(static_cast<std::int32_t>(group_index), completed.tail->tail_tokens)
             : 0;
-    const auto history_range = [&](std::int32_t first_block, std::int32_t past_end_block) {
-        PublishedRange range{.first_cache_block = first_block, .boundary_kind = completed.boundary_kind};
-        for (std::int32_t block = first_block; block < past_end_block; ++block) {
-            range.keys.push_back(historyBlockKey(group_index, completed, block));
-        }
-        return range;
-    };
     if (groups_[group_index].Matcher().IsPrefixClosed()) {
         // The new full pages and the tail's blocks are one contiguous run.
         const std::int32_t first_block = completed.first_new_prefix_page * blocks_per_boundary;
         const std::int32_t past_end_block = hashed_prefix_pages * blocks_per_boundary + tail_blocks;
         if (past_end_block > first_block) {
-            ranges.push_back(history_range(first_block, past_end_block));
+            ranges.push_back({{first_block, past_end_block}, completed.boundary_kind, false});
         }
         return ranges;
     }
@@ -282,12 +275,7 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
         if (boundary_tokens % groups_[group_index].Spec().checkpoint_granularity != 0) {
             return ranges;
         }
-        const ContentHash hash = completed.tail ? completed.tail->hash : ContentHash{completed.prefix_hashes.back()};
-        ranges.push_back(PublishedRange{
-            .first_cache_block = completed.state_slot,
-            .keys = {CacheKey{.group_id = groups_[group_index].Id(), .content_hash = hash, .page_offset = 0}},
-            .boundary_kind = completed.boundary_kind,
-        });
+        ranges.push_back({{completed.state_slot, completed.state_slot + 1}, completed.boundary_kind, false});
         return ranges;
     }
     // The in-forward checkpoint can precede the newest page boundary. Publish
@@ -311,42 +299,44 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
     for (const std::int32_t boundary_tokens : boundaries) {
         const BlockRange window = SlidingWindowBlocks(static_cast<std::int32_t>(group_index), boundary_tokens);
         const BlockRange sink_blocks = SinkBlocksBelow(static_cast<std::int32_t>(group_index), window);
-        if (window.first >= window.past_end && sink_blocks.first >= sink_blocks.past_end) {
-            continue;
-        }
-        PublishedRange range = history_range(window.first, window.past_end);
-        if (state_checkpoint_tokens > 0 && boundary_tokens == state_checkpoint_tokens) {
-            range.boundary_kind = CacheBoundaryKind::kEndpoint;
-        }
-        if (sink_blocks.first < sink_blocks.past_end) {
-            PublishedRange sink = history_range(sink_blocks.first, sink_blocks.past_end);
-            sink.boundary_kind = range.boundary_kind;
-            sink.sink = true;
-            ranges.push_back(std::move(sink));
-        }
-        if (!range.keys.empty()) {
-            ranges.push_back(std::move(range));
-        }
+        const auto kind = state_checkpoint_tokens > 0 && boundary_tokens == state_checkpoint_tokens
+                              ? CacheBoundaryKind::kEndpoint
+                              : completed.boundary_kind;
+        if (sink_blocks.first < sink_blocks.past_end) ranges.push_back({sink_blocks, kind, true});
+        if (window.first < window.past_end) ranges.push_back({window, kind, false});
     }
     return ranges;
 }
 
-CacheKey CacheStore::historyBlockKey(std::size_t group_index, const CompletedPages& completed,
-                                     std::int32_t block) const {
-    const std::int32_t blocks_per_boundary = BlocksPerBoundary(static_cast<std::int32_t>(group_index));
-    const std::int32_t full_blocks = static_cast<std::int32_t>(completed.prefix_hashes.size()) * blocks_per_boundary;
-    if (block < full_blocks) {
-        return CacheKey{
-            .group_id = groups_[group_index].Id(),
-            .content_hash = ContentHash{completed.prefix_hashes[static_cast<std::size_t>(block / blocks_per_boundary)]},
-            .page_offset = block % blocks_per_boundary};
+std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::size_t group_index,
+                                                                         const CompletedPages& completed) const {
+    const auto slots = CompletedSlotRanges(group_index, completed);
+    std::vector<PublishedRange> ranges;
+    ranges.reserve(slots.size());
+    const auto group = groups_[group_index].Id();
+    const auto per_page = BlocksPerBoundary(static_cast<std::int32_t>(group_index));
+    for (const auto& [blocks, kind, sink] : slots) {
+        auto& range =
+            ranges.emplace_back(PublishedRange{.first_cache_block = blocks.first, .boundary_kind = kind, .sink = sink});
+        range.keys.reserve(blocks.past_end - blocks.first);
+        if (GroupIsState(group_index)) {
+            range.keys.push_back(
+                {.group_id = group,
+                 .content_hash = completed.tail ? completed.tail->hash : ContentHash{completed.prefix_hashes.back()}});
+            continue;
+        }
+        for (auto b = blocks.first; b < blocks.past_end;) {
+            const auto page = static_cast<std::size_t>(b / per_page);
+            _assert(page < completed.prefix_hashes.size() || (completed.tail && page == completed.prefix_hashes.size()),
+                    "a published slot beyond the full pages belongs to the tail");
+            const auto hash = page < completed.prefix_hashes.size() ? ContentHash{completed.prefix_hashes[page]}
+                                                                    : completed.tail->hash;
+            const auto count = std::min(per_page - b % per_page, blocks.past_end - b);
+            for (auto end = b + count; b < end; ++b)
+                range.keys.push_back({.group_id = group, .content_hash = hash, .page_offset = b % per_page});
+        }
     }
-    _assert(completed.tail.has_value() && block - full_blocks < TailBlocksFor(static_cast<std::int32_t>(group_index),
-                                                                              completed.tail->tail_tokens),
-            "a published slot beyond the full pages belongs to the tail");
-    return CacheKey{.group_id = groups_[group_index].Id(),
-                    .content_hash = completed.tail->hash,
-                    .page_offset = block - full_blocks};
+    return ranges;
 }
 
 std::optional<CacheBlockLocation> CacheStore::LocationOf(const BlockPool& pool, std::size_t group_index,

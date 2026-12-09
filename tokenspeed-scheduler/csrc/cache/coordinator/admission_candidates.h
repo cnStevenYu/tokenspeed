@@ -101,7 +101,12 @@ inline AdmissionCandidateConstraints BuildAdmissionCandidateConstraints(
 
     if (store.UsesGds() && publication) {
         constraints.publication = std::make_unique<PublicationPreview>(store, demands, *publication);
-        for (const auto& [tier, location] : constraints.publication->Protected()) {
+        // The preview has already sorted and deduplicated physical exclusions by tier.
+        const auto& locations = constraints.publication->Protected();
+        const auto host = constraints.publication->NumProtectedHostLocations();
+        constraints.protected_locations.reserve(constraints.protected_locations.size() + locations.size() - host);
+        constraints.host_protected_locations.reserve(constraints.host_protected_locations.size() + host);
+        for (const auto& [tier, location] : locations) {
             auto& protected_locations =
                 tier == CacheTier::kDevice ? constraints.protected_locations : constraints.host_protected_locations;
             protected_locations.insert(location);

@@ -69,8 +69,8 @@ std::optional<PlannedEviction> PlanGdsEviction(const CacheStore& store,
     const auto& pool = store.DevicePool();
     const auto started = std::chrono::steady_clock::now();
     const auto* preview = constraints.publication.get();
-    const auto layout =
-        store.RecoveryDependencies().Layout(preview ? preview->Leaves() : std::span<const RecoveryIndex::Leaf>{});
+    const auto& index = store.RecoveryDependencies();
+    const auto layout = preview ? index.Layout(preview->Leaves()) : index.Layout({});
     RecoveryIndex::View view{store.RecoveryDependencies()};
     if (preview) preview->Apply(view);
     std::vector<Component> components;

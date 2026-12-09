@@ -47,3 +47,9 @@ jobs:
 
       - name: Run scheduler C++ tests
         run: ./tokenspeed-scheduler/build/tokenspeed_scheduler_tests
+
+      - name: Check incremental GDS coverage planning in Release
+        run: |
+          cmake -S tokenspeed-scheduler -B tokenspeed-scheduler/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build tokenspeed-scheduler/build --target tokenspeed_scheduler_hybrid_policy_benchmark
+          ctest --test-dir tokenspeed-scheduler/build --no-tests=error --output-on-failure -R '^GdsCoverage\.WriteThroughPressure$'

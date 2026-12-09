@@ -211,6 +211,11 @@ public:
         std::int32_t logical_block_index{-1};
         CacheBoundaryKind boundary_kind{CacheBoundaryKind::kChunk};
         bool was_acquired{false};
+        // Demoted by its own demotion or by its session's. A policy ranking
+        // demoted copies first treats the two alike, so it reads this one
+        // flag instead of CachedBlockMetadata::demoted, which is the entry's
+        // own demotion only, and its session owner.
+        bool demoted{false};
     };
 
     // Read-only admission snapshot from one index lookup; owns no block.
@@ -443,8 +448,9 @@ public:
         linkCommonEntry(cache_index, entry_it);
         if (cache_index.boundary_tree) {
             if (auto* checkpoints = cache_index.boundary_tree->GdsCheckpoints()) {
-                entry.recovery_residency = RecoveryIndex::Residency{*checkpoints->RecoveryDependencies(), key,
-                                                                    cache_index.boundary_entry_kind.tier};
+                entry.recovery_residency =
+                    RecoveryIndex::Residency{*checkpoints->RecoveryDependencies(), key,
+                                             cache_index.boundary_entry_kind.tier, &entry.block_ref, entry.session};
             }
         }
         if (newly_cached != nullptr) {
@@ -592,6 +598,21 @@ public:
         return metadataOf(*entry_it);
     }
 
+    // The policy metadata at key's entry, without the session owner that
+    // CachedBlockMetadata copies: a caller that ranks the entry only by its
+    // epoch and EvictionMetadata::demoted reads this instead.
+    std::optional<EvictionMetadata> EvictionMetadataFor(const BlockPool& pool, const CacheKey& key) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr) {
+            return std::nullopt;
+        }
+        const ConstCacheEntryIterator entry_it = findEntry(*cache_index, key);
+        if (entry_it == cache_index->entries.end()) {
+            return std::nullopt;
+        }
+        return evictionMetadataOf(*entry_it);
+    }
+
     // The next potentially evictable epoch. Entries known to be pinned have
     // already left available_order and rejoin it when their last owner leaves.
     // Reading the order key does not inspect owners or advance the cursor.
@@ -707,6 +728,45 @@ public:
         const CacheEntries* entries = findCacheEntries(pool);
         if (entries == nullptr) return;
         for (const CacheEntry& entry : entries->entries) visit(entry.block_ref);
+    }
+
+    // Every entry of one tier an epoch traversal would offer
+    // (NextEvictionEpoch): unpinned, and not left behind by a traversal that
+    // suspended it while an owner held it. One linear pass hands each one's
+    // key, location and policy metadata to the visitor, in index order; a
+    // caller that needs the eviction order walks the epochs instead. Borrowed
+    // keys neither pin blocks nor touch recency, and the visitor must not
+    // mutate this index or block ownership.
+    template <typename Visit>
+    void ForEachOfferedEntry(const BlockPool& pool, const Visit& visit) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr) {
+            return;
+        }
+        for (const CacheEntry& cache_entry : cache_index->entries) {
+            // A deferred peer release (CacheBlockRef::releaseFromPeer) leaves
+            // the block unique before the order takes the entry back, so the
+            // suspension, not the owner count alone, decides.
+            if (!cache_entry.block_ref.unique() || cache_entry.available_order.Suspended()) {
+                continue;
+            }
+            visit(cache_entry.key, cache_entry.block_ref->Location(), evictionMetadataOf(cache_entry));
+        }
+    }
+
+    // Borrowed references remain valid until a block joins, leaves or moves.
+    std::uint64_t Membership(const BlockPool& pool) const {
+        const auto* entries = findCacheEntries(pool);
+        return entries ? entries->membership : 0;
+    }
+    bool HasDemotedEntries(const BlockPool& pool) const {
+        const auto* entries = findCacheEntries(pool);
+        return entries && entries->demoted_count != 0;
+    }
+    template <typename Visit>
+    void VisitIndexedBlocks(const BlockPool& pool, const Visit& visit) const {
+        if (const auto* entries = findCacheEntries(pool))
+            for (const auto& entry : entries->entries) visit(entry.key, entry.block_ref, entry.session);
     }
 
     // Forget reuse metadata, including pinned entries, without revoking their
@@ -832,6 +892,25 @@ public:
             return std::nullopt;
         }
         return entry_it->key;
+    }
+
+    // The entry at `location` only while the eviction order still holds its
+    // node, so a caller that would otherwise walk the epochs just to learn
+    // whether this one location is offered reaches the same verdict in one
+    // lookup. An unpinned entry whose node is still suspended -- its last
+    // owner has left but the order has not taken it back yet -- is absent
+    // here, exactly as a traversal would leave it.
+    std::optional<EvictionCandidate> OrderedCandidateAt(const BlockPool& pool, CacheBlockLocation location) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr) {
+            return std::nullopt;
+        }
+        const ConstCacheEntryIterator entry_it = findEntry(*cache_index, location);
+        if (entry_it == cache_index->entries.end() || !entry_it->block_ref.unique() ||
+            entry_it->available_order.Suspended()) {
+            return std::nullopt;
+        }
+        return EvictionCandidate{.location = location, .metadata = evictionMetadataOf(*entry_it)};
     }
 
     // The entry at `location` as an epoch traversal reports it
@@ -1151,6 +1230,7 @@ private:
         // Counts the entries that joined, left or moved, so an EvictableEntry
         // can tell that the entry it borrows may be gone or elsewhere.
         std::uint64_t membership{0};
+        std::size_t demoted_count{0};
         // TrackParentEntries: by LCM block id; empty when not tracked.
         std::vector<ParentEntries> parent_entries;
     };
@@ -1202,6 +1282,7 @@ private:
             .logical_block_index = cache_entry.logical_block_index,
             .boundary_kind = cache_entry.boundary_kind,
             .was_acquired = cache_entry.was_acquired,
+            .demoted = cache_entry.demoted || (cache_entry.session && cache_entry.session->demoted),
         };
     }
     static EvictionOrder evictionOrder(const CacheEntry& cache_entry) {
@@ -1221,6 +1302,7 @@ private:
     void touchEntry(CacheEntries& cache_index, CacheEntryIterator entry_it, std::uint64_t access_epoch) {
         entry_it->max_access_epoch = std::max(entry_it->max_access_epoch, access_epoch);
         // A touch ends a demotion; markDemoted marks the entry after its own.
+        cache_index.demoted_count -= entry_it->demoted;
         entry_it->demoted = false;
         if (entry_it->session && entry_it->session->demoted) access_epoch = 0;
         const std::uint64_t previous_epoch = entry_it->last_access_epoch;
@@ -1246,6 +1328,7 @@ private:
     void markDemoted(CacheEntries& cache_index, CacheEntryIterator entry_it, std::uint64_t epoch) {
         entry_it->was_acquired = false;
         touchEntry(cache_index, entry_it, epoch);
+        ++cache_index.demoted_count;
         entry_it->demoted = true;
     }
 
@@ -1342,6 +1425,7 @@ private:
         return cache_index.by_location.Find(location);
     }
     void eraseEntry(CacheEntries& cache_index, CacheEntryIterator entry_it) {
+        cache_index.demoted_count -= entry_it->demoted;
         if (CacheEntry* peer = entry_it->common_peer) {
             CacheEntries& source = cache_index.common_source ? cache_index : *cache_index.common_peer;
             CacheEntry& source_entry = cache_index.common_source ? *entry_it : *peer;

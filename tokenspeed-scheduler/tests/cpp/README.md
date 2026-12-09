@@ -7,7 +7,7 @@ measures read-only admission plans. Build it in Release with tests enabled,
 then supply all arguments explicitly:
 
 ```text
-POLICY HOST_MODE POINTS ITERATIONS KV_BLOCKS CHECKPOINT_PAGES BRANCHES WARMUPS
+POLICY HOST_MODE POINTS ITERATIONS KV_BLOCKS CHECKPOINT_PAGES BRANCHES WARMUPS [write_back|write_through]
 ```
 
 Policies are `lru` and `gds`. Host modes are `none`, `blocked`, `free`,
@@ -48,6 +48,61 @@ Retain flags, source/binary hashes and peak RSS.
 LRU's signature covers Device victims; Host settlement happens at commit.
 Model numerics and NPU TTFT need separate serving validation using the same
 PD configuration as calibration and the original workload.
+
+### Device pressure during Host write-back
+
+The `pressure` layout builds independent checkpoint chains with Full KV on
+Device and State on Host. A missing KV page near the end of each chain can keep
+several descendants waiting. Reserved Host destinations consume capacity before
+they become readable. Broken checkpoints have a missing input with no promised
+copy. The fixture checks the three recovery populations against the real index.
+
+After the write policy, supply the number of pending checkpoints, the number
+of broken checkpoints, free Host parents **after** reservation, and the
+completion state (`pending` or `acked`). In the acknowledged control the
+fixture publishes the same pages and retains their references to isolate
+readability from changes in physical capacity and pinning. Both policies plan
+on the supplied layout, independent of which policy produced it. For example:
+
+```bash
+tokenspeed_scheduler_hybrid_policy_benchmark gds pressure 360 5 384 40 12 1 write_back 115 2 512 pending
+tokenspeed_scheduler_hybrid_policy_benchmark gds pressure 360 5 384 40 12 1 write_through 115 2 512 pending
+```
+
+The CPU and wall samples cover read-only admission. A separate verification
+plan emits inclusive span time in nanoseconds and call counts. The pressure
+signature includes Device/Host victims, migration keys, held Host dependencies,
+logical losses, retention rejections and both watermarks. The benchmark
+models the cache metadata and allocation plan. DMA, ACK latency, queueing and
+forward execution require an end-to-end run.
+
+### Write-through coverage regression
+
+Supply `write_through` to exercise a Host pool with write-through eviction.
+The original eight-argument benchmark uses write-back for a Host pool.
+
+The offline regression publishes 384 checkpoints in three branches, each
+checkpoint eight pages beyond the previous one. It fills Device and leaves
+16 Host parents free. Pressure for 64 additional KV blocks and a State
+rotation releases 72 Device blocks and loses eight checkpoints. An
+eight-block control loses one checkpoint. Both cases check the complete
+removal, write-back and rejection counts.
+
+Build the hybrid policy benchmark. The scheduler C++ workflow runs the
+following test in Release after its regular correctness tests.
+
+```bash
+ctest --test-dir tokenspeed-scheduler/build --output-on-failure -R '^GdsCoverage\.WriteThroughPressure$'
+```
+
+In Release the test compares thread CPU for the two pressures on the
+same core on Linux, alternating order over three processes per case with
+15 timed samples per process. A 64-to-8-block median ratio above 1.75
+fails. Both cases pay for the initial coverage build. The larger demand
+exposes the additional cost of updating seven more dirty routes.
+For a calibrated machine the script also accepts an absolute limit, e.g.
+`--max-cpu-us 3800`, alongside `--check-scaling` and the benchmark path.
+Other build configurations exercise the 64-block layout and plan checks.
 
 ## Admission with a full prefix cache
 

@@ -34,13 +34,15 @@ class PublicationPreview {
 public:
     PublicationPreview(const CacheStore& store, std::span<const GroupDemand> demands,
                        const CheckpointPublication& publication);
-    std::span<const RecoveryIndex::Leaf> Leaves() const { return leaves_; }
+    // Only a planner that builds a private coverage layout needs the leaf expansion.
+    std::vector<RecoveryIndex::Leaf> Leaves() const;
     std::vector<CheckpointTree::RecoveryPoint> Points(const CacheStore& store) const;
     void Apply(RecoveryIndex::View& view) const { view.Apply(publications_); }
     const RecoveryIndex::Entry& At(const ContentHash& hash, const RecoveryIndex::View& view) const;
     RecoveryIndex::Entry Resolve(const ContentHash& hash, const RecoveryIndex::View& view,
                                  bool allow_device_copy) const;
     bool Holds(const ContentHash& hash) const { return routes_.contains(hash); }
+    std::size_t NumProtectedHostLocations() const;
     const auto& Protected() const { return protected_; }
 
 private:
@@ -49,7 +51,8 @@ private:
         std::int32_t tokens;
     };
     std::vector<Point> points_;
-    std::vector<RecoveryIndex::Leaf> leaves_;
+    CacheKey KeyAt(std::size_t group, std::int32_t block, std::int32_t full_pages, const ContentHash& boundary) const;
+    const CacheStore& store_;
     std::vector<RecoveryIndex::View::Change> publications_;
     std::vector<std::pair<CacheTier, CacheBlockLocation>> protected_;
     std::unordered_map<ContentHash, RecoveryIndex::Entry> routes_;

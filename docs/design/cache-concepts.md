@@ -3901,8 +3901,19 @@ State pages used for snapshots and transfers.
 ## Hybrid recovery eviction
 
 Under pressure, `PublicationPreview` describes the completed components that
-the admission will publish. It reuses `CompletedBlockRanges` and the recovery
-resolver, and augments plan-local lineage and coverage. A new intermediate
+the admission will publish. It shares completed slot ranges with publication
+commit and the required group windows with the indexed recovery resolver.
+Within each window it selects the producer or readable Device copy first,
+then Host, and collects physical exemptions and same-tier paths in one pass.
+The tiered planner uses committed layout coordinates. A preview route remains
+a possible fallback, but every physical input on its selected tier is already
+excluded from eviction. It contributes no eligible victim or new Host migration
+dependency. A publication that only needs intra-page Host migrations walks
+their block ordinals directly. Logical victim scoring and cross-page Host
+paths materialize the committed coordinates and map existing candidates once.
+The Device-only planner expands missing logical leaves on demand.
+A missing dependency discards that point's tentative paths and route exemptions.
+Producer and distinct canonical slots remain protected through commit. A new intermediate
 State can shorten a descendant's fallback and reduce its exclusive suffix
 before the next victim is chosen. The preview changes no live registration,
 stamp, watermark or reference count.
@@ -3963,8 +3974,8 @@ rejects the producing request.
 partial tails with shared binary ranges. Canonical residency handles update
 shared ancestors and affected cached routes. Planners share immutable path coordinates
 while the registered leaf topology is unchanged. Adding or retiring a leaf
-invalidates the cached coordinates. A publication preview with new leaves owns
-its expanded layout until the trial ends. Each plan evaluates current residency,
+invalidates the cached coordinates. A Device-only plan with new preview leaves
+owns its expanded layout until the trial ends. Each plan evaluates current residency,
 held pages, capacity and checkpoint scores independently. Under diskless write-through pressure, the range counts identify the required
 keys with no backup in the plan's view. A subtree fully backed on Host can
 release its Device copies together. Every group checks its exact required
@@ -3982,6 +3993,33 @@ overlay when publication and pending writes are present. Candidate selection
 respects held blocks, placement buckets and the current plan's capacity.
 A successful batch applies the selected residency changes and updates watches
 once per affected point.
+
+When every checkpoint is ready through Device KV and its own Host State, there
+is just one route per checkpoint. For aligned checkpoints with one slot per
+parent, the planner can use this geometry directly. Write-through counts
+eligible pages on intervals shared by the same recovery paths. Dropping the
+last but one user transfers the interval's exclusive capacity to its survivor.
+Write-back visits eligible Device candidates in stable depth order and checks
+actual Device and Host placement before keeping the Host State of affected
+points. The reusable depth order belongs to the committed leaf layout and is
+invalidated by a change in boundary depths. Eligibility, victim scores and
+the physical cut are evaluated again for each admission.
+
+Tiered GDS uses one logical eviction loop for Device and Host pressure. A
+plan builds a per-tier score index at its first logical loss attempt. Shared
+intervals track the live user count and XOR of the user IDs. An interval that
+becomes exclusive changes its remaining owner's relief. Losing a fallback
+ancestor also changes descendant scores, up to the next live memory checkpoint.
+A fixed-width radix ordering yields the lowest two scores with the existing
+demotion, freshness and publication tie breaks. Each trial updates eligibility
+as it removes or restores pages and copy reservations. Route notifications are
+reconciled against the current view after a commit or rollback.
+
+Only affected scores need refreshing after initialization. Emitting physical
+victims still visits released pages. Disk-backed ancestry can require multiple
+fallback comparisons. For a non-power-of-two packing the selected owner's
+exclusive contributions are summed in census order to preserve floating-point
+ties. Debug score traces enumerate all eligible scores in publication order.
 
 The recovery range index points at nodes owned by the range DAG. Each node
 removes its index entry on destruction. Active ranges have reusable slot IDs
@@ -4007,26 +4045,25 @@ incremental capacity shadow, including Host reservations by bucket, instead
 of replaying every earlier victim for each fit. A recovery-view copy is an
 independent snapshot and does not copy active trial lifetimes.
 
-Changed recovery identities refresh only their coverage contributions. Route
-snapshots are immutable; count arrays are copied only when selected paths or
-logical survivors change. Unchanged recovery results reuse their coverage.
-Publication previews still rebuild because they may introduce routes outside
-the resident index. Heavy-path layout construction uses compact child links,
-and the candidate census shares one location lookup with held-State checks.
-These structures remain plan-local and observe current ownership on each plan.
+The checkpoint tree iterates live points in publication order and reads their
+current parent, freshness and both stamps. A removed and republished point
+takes a new sequence. During admission a retry can reuse the point list,
+baseline availability and fixed-route proof. Each physical attempt still
+owns its candidate exclusions, capacity shadows, view and undo journal.
 
-Host placement builds coverage before a pressure trial's snapshot, so a
-rejected trial restores the same coverage rather than rebuilding it for the
-next demand. Demand alone does not change coverage; residency and survivor
-changes still invalidate it, except that removing a Host copy unused by every
-selected surviving route preserves that coverage. The planner charges each
-unused Host copy to its physical group and bucket in candidate order. It
-updates the route overlay once for the selected copies before returning a
-successful allocation or considering a Disk substitute or logical eviction.
-Shared checkpoints are resolved once per batch. The same trial owns both the
-capacity and route changes, including their rollback.
-Device removal, logical loss and Disk-backed replacement retain their normal
-coverage invalidation. Free capacity needs no snapshot. Without a Disk
+The planner keeps one mutable coverage table per attempt. Changes and undo both
+mark the affected identities. The next coverage read reconciles their previous
+and current selected intervals, applying only the set differences to consumer
+counts and the exclusive owner. A preview may introduce routes outside the
+resident index and invalidates this table. Preservation tracks originally
+available survivors that have lost their route in publication order.
+
+A Host pressure trial indexes its eligible, zero-consumer copies in physical
+candidate order. The first funding request initializes this index. A change
+in consumer count or physical eligibility updates the affected candidates,
+including after a failed segment. Each selected copy is charged to its group
+and bucket. The planner applies the selected changes together before trying
+a Disk substitute or logical eviction. Free capacity needs no snapshot. Without a Disk
 pool, placement skips the clean-copy scan entirely. Within one Host plan, a
 failed single-block demand can be reused for the same group and ownership
 bucket until any segment succeeds. Other groups and buckets are still tried;
@@ -4040,12 +4077,83 @@ in that plan reuse the census. A Host landing covered by free capacity or
 redundant Host copies avoids this Device scan. Optional Host placement stays
 on the physical release path.
 
+The Device census is a set, not an order: the score index ranks the points and
+each release step reads that point's pages by layout position. The two releases
+that still consume the eviction order, the shared-page cut and the physical
+capacity fallback, walk the epochs themselves when they run. The census lists
+every entry an epoch traversal would offer, which is every unpinned entry the
+order still holds; a page set aside by an earlier traversal stays out until its
+last owner's release is finished. It reads the indexed page map, where an owner
+count alone settles eligibility, while no entry or session is demoted and none
+is set aside, and reads each group's entries otherwise.
+
+The page map follows each Device entry itself, from the residency event that
+entry reports when it joins or leaves, so a committed plan does not make the
+next read rescan the index. It holds the address of each entry's own block
+reference, which a relocation rewrites in place, so only a join or a leave
+changes it. A layout change, or an entry the layout cannot place, retires the
+map until the next read rebuilds it. The map counts one live page per
+position, and a plan reads positions, not locations; the census therefore keeps
+no location index of its own.
+
+Where copies are forbidden, a cut that releases a page with no lower-tier copy
+can only fail: the victim's own route reads that page. A removal lowers the
+parent shortfall by at most one, so the first `Shortfall` pages of the release
+order are certainly released, and an uncovered one among them proves the trial
+fails. Both the point cut and the shared cut check that before paying for a
+trial whose whole outcome is a rollback. The probe can prove failure, never
+success.
+
 Device pressure first tries eligible copy-only releases across the candidate
 census before migration or logical loss. A batch preserves each available route by protecting its last required copy.
 The trial view can memoize the rejection of the exact key until a residency
 or transaction change. A neighboring key can have a different backup.
 Copy-only relief advances neither watermark. The physical capacity shadow
 keeps the actual bucket and parent relief for the chosen candidates.
+
+On a diskless Device admission with no publication preview, registered leaves
+with a published same-key Host copy can be visited directly. Their residency
+handles add or remove them as either copy changes. The walk considers deeper
+boundaries first, checks the current Device owner and request exclusions, and
+charges actual physical relief in the capacity shadow. A bounded number of
+skipped candidates returns control to the ordinary planner. A shortfall never
+publishes partial removals. The two write policies share this lookup. A diskless write-through placement
+continues a single physical cursor when it first needs a recovery-protection
+mask, replaying its short tentative prefix against a fresh capacity shadow.
+In write-back the proof used for direct release expires before migration. A
+Device page required while it has no mirror may still be copied to Host.
+Generic physical selection prefers demoted candidates, deeper boundaries and
+then State. Equal ranks keep the eviction cursor order. This ordering can
+determine which checkpoint survives when Host has no free space.
+
+When every recovery point is ready and aligned, KV on Device and checkpoint
+State on Host can form a single readable route per point. For unpacked Device
+pages, the recovery index can borrow a Device block reference for each leaf
+position. The planner validates the layout identity and each group's physical
+membership version before reading those references. A relocation advances the
+version too. The view holds no block pins. Session demotion, suspended eviction
+entries, unregistered pages and request-owned releases can require the ordinary
+candidate walk.
+
+Write-back visits the deepest bands until Device demand fits. Each band uses
+the live eviction rank, pin and request protection. The capacity check charges
+each copy to its Host bucket. Write-through counts eligible pages in the
+current route intervals and uses the usual GDS score to choose a recovery
+point. Only the last user of a shared interval can release its pages. Both
+strategies check held Host State on every admission. A failed indexed attempt
+discards its hypothetical physical changes before retrying with the full census.
+
+After safe releases, a write-back trial can batch single-source Device blocks
+into free Host slots in their source buckets. The dependency DAG identifies
+the union of Host inputs on affected surviving routes. An aligned checkpoint
+can resolve this union once per shared subtree on the unmodified index. If safe
+Device removals have already changed the view or Host writes are pending, the
+planner applies the whole batch of same-key substitutions to that view, verifies
+every surviving route once and takes existing Host holds from the final routes.
+A failed trial restores the previous view and capacity. Publication previews
+and migrations that cannot fit in free Host capacity use the general trial. Write-through builds coverage from the selected Device
+and Host routes once. Within a plan, a changed recovery point updates its
+old and new contributions. Trial rollback restores the previous coverage.
 
 Remaining preservation trials may reserve Host capacity. Failure to preserve
 cache content is not itself an admission failure or fresh rejection: the

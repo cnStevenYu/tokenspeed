@@ -2659,6 +2659,66 @@ TEST(DiskGdsTest, RejectedHostSegmentRestoresCoverageBeforeLaterSingleRows) {
     EXPECT_DOUBLE_EQ(store.GdsStats().host_watermark, 0);
 }
 
+// A sharded group's Host demand names one bucket. Only a clean copy in that
+// bucket can fund it, so the cheapest clean copy elsewhere must stay: releasing
+// it loses a Host copy without bringing the demand any closer to fitting.
+TEST(DiskGdsTest, CleanCopyOutsideTheDemandedBucketIsNotReclaimed) {
+    std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = kGrain, .shard_count = 2},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0, .shard_count = 1},
+    };
+    DiskTierCache cache(specs, /*disk_parents=*/32, GdsDiskLimits(), /*host_parents=*/4);
+    ConfigureDiskGds(cache);
+    auto& store = cache.coordinator.Store();
+    // Two checkpoints share their first page, so the shared page has two route
+    // users and the tail pages have one: the per-copy rank prefers a tail.
+    // Two checkpoints, at two and three pages: the tail page carries only the
+    // longer route, so its clean copy ranks cheapest of the two below.
+    const Prompt shared(2, 1);
+    const Prompt longer(3, 1);
+    auto tables = cache.OnDevice(longer);
+    cache.coordinator.Free(tables);
+    auto shared_tables = cache.OnDevice(shared);
+    cache.coordinator.Free(shared_tables);
+    const auto keys = cache.DeviceKeys(longer);
+    ASSERT_EQ(keys.size(), 5u) << "three KV pages and two State checkpoints";
+    const CacheKey tail = keys[2];      // only the three-page route reads it
+    const CacheKey junction = keys[1];  // both routes read it
+    // The cheapest clean copy sits in bucket 0; only the dearer one in bucket 1
+    // can fund a bucket-1 demand.
+    for (const auto& key : keys) {
+        const std::int32_t bucket = key.group_id != 0 ? 0 : (key == junction ? 1 : 0);
+        auto block = cache.coordinator.Host().AcquireHostBlock(key.group_id, bucket);
+        ASSERT_TRUE(block);
+        cache.coordinator.Host().CacheHostBlock(block, key, std::nullopt);
+    }
+    ASSERT_TRUE(cache.coordinator.ClearDeviceCache());
+    const std::array clean{tail, junction};
+    CopyToDisk(cache, clean);
+    // Pin every Host block left: a pinned block is no candidate, so the plan
+    // must choose between the two clean copies.
+    std::vector<CacheBlockRef> held;
+    for (std::uint32_t group = 0; group < 2; ++group)
+        for (std::int32_t bucket = 0; bucket < (group == 0 ? 2 : 1); ++bucket) {
+            const std::array<std::int32_t, 1> one{bucket};
+            for (;;) {
+                auto blocks = cache.host.AcquireBlocksInBuckets(group, one);
+                if (blocks.empty()) break;
+                held.push_back(std::move(blocks.front()));
+            }
+        }
+    const std::array<std::uint32_t, 1> groups{0};
+    const std::array<std::int32_t, 1> buckets{1};
+    const std::array<std::size_t, 1> ends{1};
+    auto selected = PlanTieredHostAllocation(store, groups, buckets, ends, false, false);
+    ASSERT_TRUE(selected.plan);
+    EXPECT_EQ(selected.accepted, (std::vector<bool>{true}));
+    EXPECT_EQ(selected.plan->stats.host_clean_copies_released, 1u);
+    ASSERT_EQ(selected.plan->host_removals.size(), 1u);
+    EXPECT_EQ(selected.plan->host_removals.front().key, junction);
+    EXPECT_TRUE(selected.plan->losses.empty());
+}
+
 TEST(DiskGdsTest, OptionalRowsReclaimDeviceDuplicatesThenDiskCopiesWithoutLogicalLoss) {
     DiskTierCache cache(FullAndState(), 32, GdsDiskLimits());
     ConfigureDiskGds(cache);

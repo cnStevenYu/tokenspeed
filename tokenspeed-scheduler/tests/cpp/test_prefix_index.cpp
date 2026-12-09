@@ -33,6 +33,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,7 @@
 #include "cache/prefix/flat_pointer_index.h"
 #include "cache/prefix/prefix_index.h"
 #include "cache/prefix/prefix_matcher.h"
+#include "cache/tier/peer_exports.h"
 
 namespace tokenspeed::test {
 namespace {
@@ -1718,6 +1720,99 @@ TEST(PrefixCacheIndexParentEntriesTest, MatchesAFullScanAcrossEveryEntryChange) 
     }
     pins.clear();
     private_blocks.clear();
+}
+
+// The offered set is read without the eviction order, so it must agree with
+// what the order itself hands out, including across a suspension.
+std::vector<CacheBlockLocation> OfferedLocations(const PrefixCacheIndex& index, const BlockPool& pool) {
+    std::vector<CacheBlockLocation> offered;
+    index.ForEachOfferedEntry(pool, [&](const CacheKey&, CacheBlockLocation location,
+                                        const PrefixCacheIndex::EvictionMetadata&) { offered.push_back(location); });
+    std::ranges::sort(offered, [](CacheBlockLocation lhs, CacheBlockLocation rhs) {
+        return std::pair{lhs.lcm_block_id, lhs.slot_index} < std::pair{rhs.lcm_block_id, rhs.slot_index};
+    });
+    return offered;
+}
+
+TEST(PrefixCacheIndexEvictionOrderTest, TheOfferedEntriesAreTheOnesTheOrderHandsOut) {
+    BlockPool pool(3, {1});
+    PrefixCacheIndex index(kGroupId);
+    const CacheBlockLocation free = Cache(index, pool, "free", /*access_epoch=*/10);
+    Cache(index, pool, "held", /*access_epoch=*/20);
+    CacheBlockRef owner = index.Find(pool, KeyOf("held"));
+
+    // The traversal sets the pinned entry aside, which is why an owner count
+    // of one alone cannot decide what is offered.
+    EXPECT_EQ(DrainEvictionOrder(index, pool), (std::vector<CacheBlockLocation>{free}));
+    EXPECT_EQ(OfferedLocations(index, pool), (std::vector<CacheBlockLocation>{free}));
+
+    const CacheBlockLocation held = owner->Location();
+    owner.reset();
+    auto expected = std::vector<CacheBlockLocation>{free, held};
+    std::ranges::sort(expected, [](CacheBlockLocation lhs, CacheBlockLocation rhs) {
+        return std::pair{lhs.lcm_block_id, lhs.slot_index} < std::pair{rhs.lcm_block_id, rhs.slot_index};
+    });
+    EXPECT_EQ(OfferedLocations(index, pool), expected) << "a released entry rejoins the offered set";
+    EXPECT_EQ(DrainEvictionOrder(index, pool).size(), 2u);
+}
+
+TEST(PrefixCacheIndexEvictionOrderTest, APolicyReadsOneDemotedFlagForTheEntryAndItsSession) {
+    BlockPool pool(4, {1});
+    PrefixCacheIndex index(kGroupId);
+    const auto session = std::make_shared<SessionCacheTag>();
+    CacheBlockRef block = pool.AcquireBlock(kGroupId);
+    const CacheBlockLocation shared = block->Location();
+    index.Register(pool, block, KeyOf("shared"), /*access_epoch=*/5, /*logical_block_index=*/0,
+                   CacheBoundaryKind::kChunk, /*newly_cached=*/nullptr, session);
+    block.reset();
+    const CacheBlockLocation own = Cache(index, pool, "own", /*access_epoch=*/5);
+    const CacheBlockLocation plain = Cache(index, pool, "plain", /*access_epoch=*/5);
+    ASSERT_TRUE(index.Demote(pool, KeyOf("own"), /*epoch=*/0, /*write_back_holds=*/0));
+
+    std::unordered_map<std::int32_t, bool> demoted;
+    index.ForEachOfferedEntry(
+        pool, [&](const CacheKey&, CacheBlockLocation location, const PrefixCacheIndex::EvictionMetadata& metadata) {
+            demoted.emplace(location.lcm_block_id, metadata.demoted);
+        });
+    EXPECT_TRUE(demoted.at(own.lcm_block_id));
+    EXPECT_FALSE(demoted.at(shared.lcm_block_id));
+    EXPECT_FALSE(demoted.at(plain.lcm_block_id));
+
+    // A session's demotion never marks the entry itself, so the policy's one
+    // flag is the only place the two appear together.
+    session->demoted = true;
+    demoted.clear();
+    index.ForEachOfferedEntry(
+        pool, [&](const CacheKey&, CacheBlockLocation location, const PrefixCacheIndex::EvictionMetadata& metadata) {
+            demoted.emplace(location.lcm_block_id, metadata.demoted);
+        });
+    EXPECT_TRUE(demoted.at(shared.lcm_block_id));
+    EXPECT_FALSE(index.MetadataFor(pool, shared)->demoted);
+    EXPECT_FALSE(demoted.at(plain.lcm_block_id));
+}
+
+// A peer's release defers the owner notification, so an entry can be its
+// block's only owner while the eviction order still holds it aside. The
+// offered set follows the order, not the owner count.
+TEST(PrefixCacheIndexEvictionOrderTest, ADeferredPeerReleaseLeavesTheEntryUnoffered) {
+    BlockPool pool(3, {1});
+    PrefixCacheIndex index(kGroupId);
+    const CacheBlockLocation free = Cache(index, pool, "free", /*access_epoch=*/10);
+    Cache(index, pool, "exported", /*access_epoch=*/20);
+    std::vector<CacheBlockRef> pins{index.Find(pool, KeyOf("exported"))};
+    const CacheBlockLocation exported = pins.front()->Location();
+    PeerPinRelease release{pins};
+
+    // The traversal sets the exported entry aside while the peer holds it.
+    EXPECT_EQ(DrainEvictionOrder(index, pool), (std::vector<CacheBlockLocation>{free}));
+    ASSERT_TRUE(release.Release());
+    EXPECT_TRUE(index.UnpinnedCandidateAt(pool, exported).has_value()) << "the owner count has already dropped";
+    EXPECT_FALSE(index.OrderedCandidateAt(pool, exported).has_value()) << "the order still holds it aside";
+    EXPECT_EQ(OfferedLocations(index, pool), (std::vector<CacheBlockLocation>{free}));
+    EXPECT_EQ(DrainEvictionOrder(index, pool), (std::vector<CacheBlockLocation>{free}));
+
+    release.Close();
+    EXPECT_EQ(OfferedLocations(index, pool).size(), 2u) << "the finished release restores the entry";
 }
 
 }  // namespace tokenspeed::test

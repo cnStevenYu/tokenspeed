@@ -29,10 +29,12 @@
 
 #include "cache/coordinator/admission_planner.h"
 #include "cache/coordinator/gds_coverage.h"
+#include "cache/coordinator/gds_drop_index.h"
 
 #include "cache/coordinator/gds_planner.h"
 #include "cache/coordinator/gds_tiered.h"
 #include "cache/coordinator/recovery_route.h"
+#include "core/profile_span.h"
 #include "fsm/forward_states.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache_test_access.h"
@@ -727,6 +729,170 @@ TEST(RecoveryCoverage, RangeSubtractionsMatchIndividualLiveConsumers) {
     }
 }
 
+TEST(GdsDropPriority, FirstAndRunnerUpFollowThePolicyAcrossRekeysAndErases) {
+    constexpr std::size_t units = 97;
+    DropPriority order{units};
+    using Key = std::tuple<bool, double, bool, std::uint64_t, std::size_t>;
+    std::array<std::optional<Key>, units> current{};
+    std::set<Key> reference;
+    std::mt19937 random{132};
+    for (int step = 0; step < 12000; ++step) {
+        const auto unit = random() % units;
+        if (current[unit]) reference.erase(*current[unit]);
+        current[unit].reset();
+        order.Erase(unit);
+        if (random() % 4) {
+            const bool ordinary = random() % 2;
+            const double score = (random() % 31) * 0.125;
+            const bool fresh = random() % 2;
+            const auto sequence = random() % 8;
+            current[unit] = Key{ordinary, score, fresh, sequence, unit};
+            reference.insert(*current[unit]);
+            order.Insert(unit, ordinary, score, fresh, sequence);
+        }
+        if (reference.empty()) {
+            ASSERT_FALSE(order.First());
+        } else {
+            const auto first = std::get<4>(*reference.begin());
+            ASSERT_EQ(order.First(), first);
+            const auto second = std::next(reference.begin());
+            const auto expected = second == reference.end() ? std::nullopt : std::optional{std::get<4>(*second)};
+            ASSERT_EQ(order.Second(first), expected);
+        }
+    }
+}
+
+TEST(GdsDropCoverage, ChangingARouteCanSplitSharedRunsAndRestoreThePreviousOwners) {
+    DropIntervals coverage;
+    std::vector<DropIntervals::Endpoint> ends{{0, 1, 1}, {8, 1, -1}, {3, 2, 1}, {7, 2, -1}};
+    const auto weight = [](auto first, auto end) {
+        return DropRelief{static_cast<double>(end - first), static_cast<std::int64_t>(end - first)};
+    };
+    coverage.Build(ends, 8, weight, [](auto, auto) {});
+    const auto update = [&](int delta) {
+        coverage.Adjust({2, 5}, 3, delta, weight, [&](auto, auto, auto& run) {
+            run.users += delta;
+            run.owners ^= 3;
+        });
+    };
+    update(1);
+    for (std::size_t pos = 0; pos < 8; ++pos) {
+        const bool b = 3 <= pos && pos < 7;
+        const bool c = 2 <= pos && pos < 5;
+        EXPECT_EQ(coverage.At(pos).users, 1 + b + c);
+        EXPECT_EQ(coverage.At(pos).owners, 1 ^ (b ? 2 : 0) ^ (c ? 3 : 0));
+    }
+    update(-1);
+    for (std::size_t pos = 0; pos < 8; ++pos) {
+        EXPECT_EQ(coverage.At(pos).users, 1 + (3 <= pos && pos < 7));
+        EXPECT_EQ(coverage.At(pos).owners, 1 ^ (3 <= pos && pos < 7 ? 2 : 0));
+    }
+}
+
+class SingleRoutePressure : public testing::TestWithParam<bool> {};
+
+TEST_P(SingleRoutePressure, ChangedDemandSelectsTheSharedHistoryOnlyWhenNecessary) {
+    BlockPool device{32, {1, 1}}, host{32, {1, 1}};
+    const bool write_back = GetParam();
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, write_back, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    const Point parent{16}, child{32};
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    for (const auto* point : {&parent, &child}) {
+        PublishPoint(cache, *point);
+        const CacheKey key{.group_id = 1, .content_hash = point->Hash()};
+        {
+            auto block = host.AcquireBlock(1);
+            cache.Host().CacheHostBlock(block, key, std::nullopt);
+        }
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 1, *store.LocationOf(device, 1, key),
+                                                               &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    }
+    std::vector<CacheBlockRef> pins;
+    while (device.NumEmptyLcmBlocks()) pins.push_back(device.AcquireBlock(0));
+    for (const int demand : {1, 5, 1}) {
+        std::vector<BlockTable> tables(2);
+        const std::array<GroupDemand, 2> groups{
+            GroupDemand{.table = &tables[0], .extent = DenseGrowth{kPage * demand}},
+            GroupDemand{.table = &tables[1], .extent = StateStep{StateStep::Kind::kKeep}}};
+        auto plan = planAdmission(store, CheckpointAging{}, cache.Prober().ProbePrefix({}), groups, std::nullopt,
+                                  std::nullopt, {}, {}, write_back);
+        ASSERT_TRUE(plan && plan->eviction.gds && plan->eviction.gds->tiered);
+        const auto& cut = *plan->eviction.gds->tiered;
+        if (write_back) {
+            EXPECT_TRUE(cut.losses.empty());
+            EXPECT_EQ(cut.host_copies.size(), static_cast<std::size_t>(demand));
+            EXPECT_EQ(cut.host_kept.size(), demand == 1 ? 1u : 2u);
+            EXPECT_NE(std::ranges::find(cut.host_kept, CacheKey{.group_id = 1, .content_hash = child.Hash()}),
+                      cut.host_kept.end());
+        } else {
+            EXPECT_TRUE(cut.host_copies.empty());
+            EXPECT_EQ(cut.losses.size(), demand == 1 ? 1u : 2u);
+            EXPECT_NE(std::ranges::find(cut.losses, child.Hash()), cut.losses.end());
+            EXPECT_EQ(cut.device_removals.size(), demand == 1 ? 4u : 8u);
+        }
+    }
+}
+
+TEST_P(SingleRoutePressure, EachPlanReadsCurrentPinsProtectionAndLocation) {
+    BlockPool device{12, {1, 1}}, host{12, {1, 1}};
+    const bool write_back = GetParam();
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, write_back, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    const Point point{16};
+    PublishPoint(cache, point);
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    const CacheKey state{.group_id = 1, .content_hash = point.Hash()};
+    {
+        auto block = host.AcquireBlock(1);
+        cache.Host().CacheHostBlock(block, state, std::nullopt);
+    }
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 1, *store.LocationOf(device, 1, state),
+                                                           &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    std::vector<CacheBlockRef> busy;
+    while (device.NumEmptyLcmBlocks()) busy.push_back(device.AcquireBlock(0));
+    std::pmr::monotonic_buffer_resource arena;
+    AdmissionCandidateConstraints constraints{&arena};
+    std::array<BlockPlacementDemand, 2> demand{};
+    for (auto& group : demand) group.blocks_by_bucket = {0};
+    demand[0].any_bucket_blocks = 1;
+    const auto select = [&]() {
+        CacheEvictionPlan capacity{device, store.Groups()};
+        auto plan = PlanGdsEviction(store, constraints, demand, capacity, &arena);
+        EXPECT_TRUE(plan && plan->gds && plan->gds->tiered);
+        return plan && plan->gds ? plan->gds->tiered : nullptr;
+    };
+    const auto initial = select();
+    ASSERT_TRUE(initial && !initial->device_removals.empty());
+    const auto victim = initial->device_removals.front();
+    ASSERT_TRUE(victim.key);
+    const auto includes = [&](const auto& plan, CacheBlockLocation location) {
+        return plan && std::ranges::any_of(plan->device_removals,
+                                           [&](const auto& member) { return member.location == location; });
+    };
+    auto& index = store.Groups()[0].Index();
+    auto held = index.Find(device, *victim.key);
+    ASSERT_TRUE(held);
+    EXPECT_FALSE(includes(select(), victim.location));
+    held.reset();
+    EXPECT_TRUE(includes(select(), victim.location));
+    constraints.protected_locations.insert(victim.location);
+    EXPECT_FALSE(includes(select(), victim.location));
+    constraints.protected_locations.clear();
+
+    auto dest = std::move(busy.back());
+    busy.pop_back();
+    const auto moved = dest->Location();
+    index.Relocate(device, victim.location, dest);
+    dest.reset();
+    busy.push_back(device.AcquireBlock(0));
+    const auto after = select();
+    EXPECT_FALSE(includes(after, victim.location));
+    EXPECT_TRUE(includes(after, moved));
+}
+
+INSTANTIATE_TEST_SUITE_P(WritePolicies, SingleRoutePressure, testing::Bool());
+
 class GdsWriteBack : public GdsEviction {
 protected:
     GdsWriteBack() : GdsEviction(true, false) {}
@@ -861,6 +1027,75 @@ TEST_F(GdsWriteBack, AdmissionPreviewPreservesTheNewPointDuringRequiredMigration
     cache.Free(tables);
 }
 
+TEST_F(GdsWriteBack, LogicalLossCanFundAHostBackedPreviewWithoutDroppingItsSharedInputs) {
+    const Point old{16}, endpoint{20};
+    Publish(old);
+    Use(old);
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    const CacheKey shared{.group_id = 0, .content_hash = ContentHash{old.hashes[1]}};
+    {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, shared, std::nullopt);
+    }
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *store.LocationOf(device, 0, shared),
+                                                           &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    std::vector<BlockTable> tables(2);
+    ASSERT_TRUE(AdmitForTest(cache, tables, 20));
+    Fill();
+    std::vector<CacheBlockRef> host_pins;
+    while (host.NumEmptyLcmBlocks()) host_pins.push_back(host.AcquireBlock(0));
+
+    // Only the older State can fund this chunk. Its history is still needed by the new endpoint.
+    const CheckpointPublication publication{
+        .tokens = endpoint.tokens, .prefix_hashes = endpoint.hashes, .first_new_prefix_page = 4, .publish_state = true};
+    const RequestProgress progress{.completed_pages = publication, .num_computed_tokens = 20};
+    ASSERT_TRUE(AdmitForTest(cache, tables, cache.Prober().ProbePrefix({}), GroupDemand{.extent = DenseGrowth{4}},
+                             progress, StateStep{StateStep::Kind::kKeep}));
+    EXPECT_FALSE(Holds(old));
+    EXPECT_TRUE(Holds(endpoint));
+    const auto& route = store.RecoveryDependencies().At(endpoint.Hash());
+    EXPECT_TRUE(route.ready);
+    EXPECT_FALSE(route.device_ready);
+    EXPECT_EQ(route.host_paths, (std::vector<RecoveryIndex::Path>{{shared, shared}}));
+    EXPECT_TRUE(store.LocationOf(host, 0, shared));
+    EXPECT_FALSE(transfers.StartEvictionStores());
+    cache.Free(tables);
+}
+
+TEST_F(GdsWriteBack, PreviewKeepsCrossPageHostInputsOfAMigratedCheckpoint) {
+    Point donor{24}, endpoint{12};
+    endpoint.tokens.front() = 99;
+    endpoint.Rehash();
+    Publish(donor);
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    std::vector<CacheKey> host_history;
+    for (std::size_t i = 0; i < 3; ++i) {
+        const CacheKey key{.group_id = 0, .content_hash = ContentHash{donor.hashes[i]}};
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, key, std::nullopt);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *store.LocationOf(device, 0, key),
+                                                               &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+        host_history.push_back(key);
+    }
+
+    std::vector<BlockTable> tables(2);
+    ASSERT_TRUE(AdmitForTest(cache, tables, 12));
+    Fill();
+    const CheckpointPublication publication{
+        .tokens = endpoint.tokens, .prefix_hashes = endpoint.hashes, .publish_state = true};
+    const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{4}},
+                             GroupDemand{.table = &tables[1], .extent = StateStep{StateStep::Kind::kKeep}}};
+    auto plan = planAdmissionWith<AdmissionPlanner>(store, CheckpointAging{}, cache.Prober().ProbePrefix({}), demands,
+                                                    12, std::nullopt, {}, {}, true, &publication);
+    ASSERT_TRUE(plan && plan->eviction.gds && plan->eviction.gds->tiered);
+    const auto& migration = *plan->eviction.gds->tiered;
+    ASSERT_EQ(migration.host_copies.size(), 1u);
+    EXPECT_EQ(migration.host_copies.front(), (CacheKey{.group_id = 1, .content_hash = donor.Hash()}));
+    EXPECT_TRUE(std::ranges::is_permutation(migration.host_kept, host_history));
+    EXPECT_TRUE(migration.losses.empty());
+    EXPECT_FALSE(Holds(endpoint));
+}
+
 TEST_F(GdsWriteBack, PendingWriteBackProtectsSharedHistoryAcrossAdmissions) {
     Point r4{16}, r8{32};
     Publish(r4);
@@ -948,6 +1183,78 @@ TEST_F(GdsWriteBack, LayoutTracksRegisteredLeavesAndKeepsPreviewKeysPrivate) {
     EXPECT_EQ(index.Layout({})->Size(), 0u);
     EXPECT_TRUE(committed->Position(state));
     EXPECT_TRUE(preview->Position(child));
+}
+
+TEST_F(GdsWriteBack, PreviewExtendsRegisteredHistoryAcrossHostAndProtectsDistinctProducers) {
+    const Point parent{16}, endpoint{24};
+    Publish(parent);
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    const auto& index = store.RecoveryDependencies();
+    const CacheKey host_key{.group_id = 0, .content_hash = ContentHash{parent.hashes[1]}};
+    auto host_copy = host.AcquireBlock(0);
+    cache.Host().CacheHostBlock(host_copy, host_key, std::nullopt);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *store.LocationOf(device, 0, host_key),
+                                                           &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    // Republish the parent's last KV from a different producer, then extend it.
+    std::vector<BlockTable> tables(2);
+    ASSERT_TRUE(AdmitForTest(cache, tables, 24));
+    CheckpointPublication publication{
+        .tokens = endpoint.tokens, .prefix_hashes = endpoint.hashes, .first_new_prefix_page = 3, .publish_state = true};
+    const std::array demands{GroupDemand{.table = &tables[0]}, GroupDemand{.table = &tables[1]}};
+    const PublicationPreview preview{store, demands, publication};
+    ASSERT_TRUE(preview.Holds(endpoint.Hash()));
+    const RecoveryIndex::View view{index};
+    const auto& route = preview.At(endpoint.Hash(), view);
+    EXPECT_TRUE(route.ready);
+    EXPECT_FALSE(route.device_ready);
+    EXPECT_EQ(route.host_paths, (std::vector<RecoveryIndex::Path>{{host_key, host_key}}));
+    EXPECT_FALSE(index.HasLeaf({.group_id = 1, .content_hash = endpoint.Hash()}));
+    EXPECT_EQ(preview.Leaves().size(), 3u);
+    EXPECT_EQ(index.Layout(preview.Leaves())->Size(), index.Layout({})->Size() + 3);
+
+    const CacheKey shared{.group_id = 0, .content_hash = parent.Hash()};
+    const auto canonical = store.LocationOf(device, 0, shared);
+    ASSERT_TRUE(canonical);
+    const auto producer = tables[0].Blocks()[3]->Location();
+    ASSERT_NE(*canonical, producer);
+    EXPECT_EQ(std::ranges::count(preview.Protected(), std::pair{CacheTier::kDevice, *canonical}), 1);
+    EXPECT_EQ(std::ranges::count(preview.Protected(), std::pair{CacheTier::kDevice, producer}), 1);
+    EXPECT_EQ(std::ranges::count(preview.Protected(), std::pair{CacheTier::kHost, host_copy->Location()}), 1);
+    EXPECT_EQ(preview.Protected().size(), 8u);
+    EXPECT_FALSE(Holds(endpoint));
+
+    const CacheKey hole{.group_id = 0, .content_hash = ContentHash{parent.hashes[2]}};
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *store.LocationOf(device, 0, hole),
+                                                           &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    const PublicationPreview incomplete{store, demands, publication};
+    EXPECT_FALSE(incomplete.Holds(endpoint.Hash()));
+    EXPECT_TRUE(incomplete.Leaves().empty());
+    EXPECT_EQ(incomplete.Protected().size(), 5u);
+    EXPECT_EQ(std::ranges::count(incomplete.Protected(), std::pair{CacheTier::kHost, host_copy->Location()}), 0);
+}
+
+TEST_F(GdsEviction, PreviewSharesNewLeavesBetweenIntermediateAndFinalCheckpoint) {
+    const Point middle{12}, endpoint{24};
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    std::vector<BlockTable> tables(2);
+    ASSERT_TRUE(AdmitForTest(cache, tables, 24));
+    std::vector<CacheBlockRef> checkpoint{CacheBlockRef{}, device.AcquireBlock(1)};
+    const CheckpointPublication publication{.tokens = endpoint.tokens,
+                                            .prefix_hashes = endpoint.hashes,
+                                            .publish_state = true,
+                                            .state_checkpoint_pages = 3,
+                                            .state_checkpoint_blocks = checkpoint};
+    const std::array demands{GroupDemand{.table = &tables[0]}, GroupDemand{.table = &tables[1]}};
+    const PublicationPreview preview{store, demands, publication};
+    EXPECT_TRUE(preview.Holds(middle.Hash()));
+    EXPECT_TRUE(preview.Holds(endpoint.Hash()));
+    EXPECT_EQ(preview.Leaves().size(), 8u);
+    EXPECT_EQ(preview.Protected().size(), 8u);
+    const auto points = preview.Points(store);
+    auto final = std::ranges::find(points, endpoint.Hash(), &CheckpointTree::RecoveryPoint::hash);
+    ASSERT_NE(final, points.end());
+    EXPECT_EQ(final->parent, middle.Hash());
+    EXPECT_EQ(store.RecoveryDependencies().Layout({})->Size(), 0u);
 }
 
 TEST_F(GdsWriteBack, HostCopyBetweenDevicePagesResumesAtTheSameCheckpoint) {
@@ -1504,6 +1811,26 @@ TEST(GdsCapacityCompleteness, EveryFeasibleLegacyAdmissionAlsoFitsGds) {
     }
 }
 
+// Compaction names its victim instead of reading a candidate census, so the
+// eligibility the census used to establish must still hold: a block the index
+// is not the only owner of cannot be taken, even with its route duplicated.
+TEST_F(GdsWriteBack, CompactionSkipsACopyTheIndexDoesNotSolelyOwn) {
+    Point point{16};
+    Publish(point);
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    const CacheKey state{.group_id = 1, .content_hash = point.Hash()};
+    {
+        auto block = host.AcquireBlock(1);
+        cache.Host().CacheHostBlock(block, state, std::nullopt);
+    }
+    AdmissionCandidateConstraints constraints{&arena};
+    auto owner = cache.GroupPrefixIndex(1).Find(device, state);
+    ASSERT_TRUE(owner);
+    EXPECT_FALSE(PlanTieredCompaction(store, constraints, state, &arena));
+    owner.reset();
+    EXPECT_TRUE(PlanTieredCompaction(store, constraints, state, &arena));
+}
+
 TEST_F(GdsWriteBack, CompactionMayRemoveADuplicateButNeverTheLastRoute) {
     Point point{16};
     Publish(point);
@@ -1690,6 +2017,20 @@ TEST(GdsHostPlacement, SuccessfulSegmentsAndRollbackPreserveDeviceHeldMixedTierS
             // Six copies are redundant. After two successful rows, a five-row
             // segment must roll back. The final four fit unless prefix stops.
             auto selected = PlanTieredHostAllocation(store, groups, buckets, ends, allow_loss, prefix);
+            // Compare two segmented pressure plans. An impossible final segment
+            // keeps both in the general planner. Moving the rejection to the end
+            // must select the same physical victims for the successful segments.
+            const std::array<std::size_t, 3> direct_ends{2, prefix ? 10u : 6u, 14};
+            const std::array<std::uint32_t, 14> direct_groups{};
+            const std::array<std::int32_t, 14> direct_buckets{};
+            const auto direct =
+                PlanTieredHostAllocation(store, direct_groups, direct_buckets, direct_ends, allow_loss, prefix);
+            ASSERT_EQ(direct.accepted_segments, prefix ? 1u : 2u);
+            ASSERT_EQ(selected.plan->host_removals.size(), direct.plan->host_removals.size());
+            for (std::size_t i = 0; i < direct.plan->host_removals.size(); ++i) {
+                EXPECT_EQ(selected.plan->host_removals[i].location, direct.plan->host_removals[i].location);
+                EXPECT_EQ(selected.plan->host_removals[i].key, direct.plan->host_removals[i].key);
+            }
             std::vector<bool> expected(groups.size(), !prefix);
             std::fill(expected.begin(), expected.begin() + 2, true);
             std::fill(expected.begin() + 2, expected.begin() + 7, false);
@@ -2032,6 +2373,68 @@ TEST_P(GdsSafeDeviceCopies, ReclaimsExistingRouteBeforeMigrationOrLogicalLoss) {
 
 INSTANTIATE_TEST_SUITE_P(TierModes, GdsSafeDeviceCopies,
                          testing::Combine(testing::Bool(), testing::Bool(), testing::Bool()));
+
+std::vector<std::string_view> spans;
+void CollectSpan(const char* name, std::int64_t, std::int64_t) {
+    spans.emplace_back(name);
+}
+
+// A point whose whole Device path is readable on Host gives its Device pages
+// back with no trial: no route changes, so nothing has to be reserved and no
+// Host capacity is needed for the cut itself. The demand exceeds the point's
+// mirrored pages, so the published-mirror fast path declines and the score
+// loop takes the cut.
+TEST_F(GdsWriteBack, CoveredPointReleasesItsDevicePagesWithoutATrial) {
+    Point covered{16}, fresh{16};
+    fresh.tokens[0] = 100;
+    fresh.Rehash();
+    Publish(covered);
+    Publish(fresh);
+    // The score order evicts a used point before a fresh one, so this makes
+    // the covered point the first victim the loop sees.
+    Use(covered);
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    std::vector<CacheKey> mirrored;
+    for (const auto& hash : covered.hashes) mirrored.push_back({.group_id = 0, .content_hash = ContentHash{hash}});
+    mirrored.push_back({.group_id = 1, .content_hash = covered.Hash()});
+    for (const auto& key : mirrored) {
+        auto block = host.AcquireBlock(key.group_id);
+        cache.Host().CacheHostBlock(block, key, std::nullopt);
+    }
+    Fill();
+    // One free Host parent, which the block beyond the mirrors migrates into.
+    // With none, funding that migration would have to reclaim the covered
+    // point's own Host copies, which only its loss releases.
+    std::vector<CacheBlockRef> host_pins;
+    while (host.NumEmptyLcmBlocks() > 1) host_pins.push_back(host.AcquireBlock(0));
+    AdmissionCandidateConstraints constraints{&arena};
+    std::array<BlockPlacementDemand, 2> demand{};
+    for (auto& group : demand) group.blocks_by_bucket = {0};
+    // One block beyond the mirrors, so the published-mirror fast path declines
+    // and the score loop has to take the cut itself.
+    demand[0].any_bucket_blocks = static_cast<std::int64_t>(mirrored.size()) + 1;
+    spans.clear();
+    SetProfileSpanSink(CollectSpan);
+    auto plan = PlanTieredDeviceEviction(store, constraints, demand, &arena);
+    SetProfileSpanSink(nullptr);
+    ASSERT_TRUE(plan);
+    EXPECT_TRUE(std::ranges::find(spans, std::string_view{"Release::Covered"}) != spans.end());
+    const auto& cut = *plan->gds->tiered;
+    std::unordered_set<CacheKey, CacheKeyHash> removed;
+    for (const auto& member : cut.device_removals)
+        if (member.key) removed.insert(*member.key);
+    for (const auto& key : mirrored) EXPECT_TRUE(removed.contains(key));
+    // The covered point keeps its route: the cut neither loses it nor reserves
+    // anything for it. The block beyond the mirrors comes from the other point.
+    EXPECT_TRUE(cut.losses.empty());
+    EXPECT_TRUE(cut.host_removals.empty());
+    CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
+    EXPECT_TRUE(store.RecoveryDependencies().At(covered.Hash()).ready);
+    EXPECT_FALSE(store.RecoveryDependencies().At(covered.Hash()).device_ready);
+    // The block beyond the mirrors was migrated, not lost: the other point
+    // waits for that write-back instead of losing its route.
+    EXPECT_TRUE(store.RecoveryDependencies().At(fresh.Hash()).pending);
+}
 
 TEST(GdsCost, ValidatesExplicitCoefficientsAndWidensTokenArithmetic) {
     EXPECT_THROW(PrefixCacheEvictionConfig::Parse("gds", std::nullopt), std::invalid_argument);
@@ -2423,6 +2826,41 @@ TEST_F(GdsWriteBack, MirroredDeviceReleasesStopAtCapacityWithoutLogicalLoss) {
     }
 }
 
+TEST_F(GdsWriteBack, ReleasesAMirrorAndWritesBackTheRemainingRequiredPage) {
+    const Point point{16};
+    Publish(point);
+    const CacheKey mirror{.group_id = 0, .content_hash = ContentHash{point.hashes.front()}};
+    const CacheKey migrate{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, mirror, std::nullopt);
+    }
+    Fill();
+    const auto& store = cache.Store();
+    AdmissionCandidateConstraints constraints{&arena};
+    for (const auto& group : store.Groups())
+        group.Index().ForEachEntry(device, [&](const CacheKey& key, const auto& entry) {
+            if (key != mirror && key != migrate) constraints.protected_locations.insert(entry.location);
+        });
+    std::array<BlockPlacementDemand, 2> demand{};
+    for (auto& group : demand) group.blocks_by_bucket = {0};
+    demand[0].any_bucket_blocks = 2;
+    auto plan = PlanTieredDeviceEviction(store, constraints, demand, &arena);
+    ASSERT_TRUE(plan);
+    const auto& cut = *plan->gds->tiered;
+    ASSERT_EQ(cut.device_removals.size(), 2u);
+    EXPECT_EQ(cut.host_copies, std::vector<CacheKey>{migrate});
+    EXPECT_TRUE(cut.losses.empty());
+    EXPECT_TRUE(cut.fresh_rejections.empty());
+    CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
+    auto op = transfers.StartEvictionStores();
+    ASSERT_TRUE(op);
+    transfers.CompleteWriteBack(op->op_id);
+    EXPECT_TRUE(cache.Host().ContainsHostCachedBlock(mirror));
+    EXPECT_TRUE(cache.Host().ContainsHostCachedBlock(migrate));
+    EXPECT_TRUE(store.RecoveryDependencies().At(point.Hash()).ready);
+}
+
 TEST_F(GdsWriteBack, OneMirroredHistoryPageCanLeaveWithoutLogicalLoss) {
     const Point point{32};
     Publish(point);
@@ -2465,6 +2903,49 @@ TEST_F(GdsWriteBack, OneMirroredHistoryPageCanLeaveWithoutLogicalLoss) {
     EXPECT_TRUE(Holds(point));
     EXPECT_TRUE(store.RecoveryDependencies().At(point.Hash()).Available());
     EXPECT_FALSE(transfers.StartEvictionStores());
+}
+
+// A pending Host write backs its checkpoint exactly like a resident copy does.
+// With one such write in flight, a mirrored page still leaves Device without a
+// migration, and the pending page keeps its own copy.
+TEST_F(GdsWriteBack, PendingHostWriteStillReleasesTheMirroredPage) {
+    const Point point{32};
+    Publish(point);
+    auto held_state = cache.GroupPrefixIndex(1).Find(device, {.group_id = 1, .content_hash = point.Hash()});
+    ASSERT_TRUE(held_state);
+    const CacheKey missing{.group_id = 0, .content_hash = ContentHash{point.hashes[6]}};
+    const CacheKey pending_key{.group_id = 0, .content_hash = ContentHash{point.hashes[7]}};
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, missing, std::nullopt);
+    }
+    auto* node = store.Boundaries().Find(pending_key.content_hash);
+    ASSERT_NE(node, nullptr);
+    CacheEvictor::PendingHostStore earlier{cache.Evictor(), *node, pending_key, false, true};
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *store.LocationOf(device, 0, pending_key),
+                                                           &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    ASSERT_TRUE(store.RecoveryDependencies().At(point.Hash()).pending);
+    Fill();
+    std::vector<CacheBlockRef> host_pins;
+    while (host.NumEmptyLcmBlocks()) host_pins.push_back(host.AcquireBlock(0));
+    AdmissionCandidateConstraints constraints{&arena};
+    for (const auto& hash : point.hashes) {
+        const CacheKey key{.group_id = 0, .content_hash = ContentHash{hash}};
+        if (key != missing) constraints.protected_locations.insert(*store.LocationOf(device, 0, key));
+    }
+    std::array<BlockPlacementDemand, 2> demand{};
+    for (auto& group : demand) group.blocks_by_bucket = {0};
+    demand[0].any_bucket_blocks = 1;
+    CacheEvictionPlan capacity{device, store.Groups()};
+    auto plan = PlanGdsEviction(store, constraints, demand, capacity, &arena);
+    ASSERT_TRUE(plan);
+    EXPECT_EQ(Blocks(*plan), 1u);
+    ASSERT_TRUE(plan->gds->tiered);
+    EXPECT_TRUE(plan->gds->tiered->host_copies.empty());
+    EXPECT_TRUE(plan->gds->tiered->host_removals.empty());
+    EXPECT_TRUE(plan->gds->tiered->losses.empty());
+    EXPECT_TRUE(store.RecoveryDependencies().At(point.Hash()).Available());
 }
 
 TEST_F(GdsEviction, RecoveryLayoutPreservesBranchesAndTails) {
@@ -2545,6 +3026,93 @@ TEST_F(GdsWriteBack, RepeatedHostLossUpdatesCoverageAndOnlyTheHostWatermark) {
     EXPECT_EQ(cache.Prober().ProbePrefix(survivor.hashes).host.num_common_tokens, 64);
     EXPECT_TRUE(store.RecoveryDependencies().At(survivor.Hash()).ready);
     CheckIndexedRoute(cache, survivor);
+}
+
+TEST_F(GdsWriteBack, MigratingASharedPageHoldsHostDependenciesOnlyOnItsConsumers) {
+    Point shared{16}, longer{32}, other{16};
+    other.tokens.front() += 42;
+    other.Rehash();
+    Publish(shared);
+    Publish(longer);
+    Publish(other);
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    const CacheKey migrate{.group_id = 0, .content_hash = ContentHash{shared.hashes.front()}};
+    const CacheKey kept{.group_id = 0, .content_hash = ContentHash{longer.hashes.back()}};
+    const CacheKey unrelated{.group_id = 0, .content_hash = ContentHash{other.hashes.back()}};
+    for (const auto& key : {kept, unrelated}) {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, key, std::nullopt);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *store.LocationOf(device, 0, key),
+                                                               &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    }
+    Fill();
+    AdmissionCandidateConstraints constraints{&arena};
+    for (const auto& group : store.Groups())
+        group.Index().ForEachEntry(device, [&](const CacheKey& key, const auto& entry) {
+            if (key != migrate) constraints.protected_locations.insert(entry.location);
+        });
+    std::array<BlockPlacementDemand, 2> demand{};
+    for (auto& group : demand) group.blocks_by_bucket = {0};
+    demand[0].any_bucket_blocks = 1;
+    auto plan = PlanTieredDeviceEviction(store, constraints, demand, &arena);
+    ASSERT_TRUE(plan);
+    EXPECT_EQ(plan->gds->tiered->host_copies, std::vector<CacheKey>{migrate});
+    EXPECT_EQ(plan->gds->tiered->host_kept, std::vector<CacheKey>{kept});
+    CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
+    auto store_op = transfers.StartEvictionStores();
+    ASSERT_TRUE(store_op);
+    transfers.CompleteWriteBack(store_op->op_id);
+    for (const auto* point : {&shared, &longer, &other})
+        EXPECT_TRUE(store.RecoveryDependencies().At(point->Hash()).ready);
+}
+
+TEST_F(GdsWriteBack, BatchMigrationKeepsReadableHostInputsAndWaitsForAnEarlierWrite) {
+    Point history{32};
+    Publish(history);
+    auto& store = cache.Store();
+    const auto kv = [&](std::size_t i) {
+        return CacheKey{.group_id = 0, .content_hash = ContentHash{history.hashes[i]}};
+    };
+    const auto kept = kv(0);
+    const auto pending = kv(1);
+    const auto first = kv(2);
+    const auto second = kv(3);
+    auto existing = host.AcquireBlock(0);
+    cache.Host().CacheHostBlock(existing, kept, std::nullopt);
+    existing.reset();
+    auto destination = host.AcquireBlock(0);
+    auto* node = store.Boundaries().Find(pending.content_hash);
+    ASSERT_NE(node, nullptr);
+    CacheEvictor::PendingHostStore earlier{cache.Evictor(), *node, pending, false, true};
+    for (const auto& key : {kept, pending}) {
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *store.LocationOf(device, 0, key),
+                                                               &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    }
+    ASSERT_TRUE(store.RecoveryDependencies().At(history.Hash()).pending);
+    Fill();
+    AdmissionCandidateConstraints constraints{&arena};
+    for (const auto& group : store.Groups())
+        group.Index().ForEachEntry(device, [&](const CacheKey& key, const auto& entry) {
+            if (key != first && key != second) constraints.protected_locations.insert(entry.location);
+        });
+    std::array<BlockPlacementDemand, 2> demand{};
+    for (auto& group : demand) group.blocks_by_bucket = {0};
+    demand[0].any_bucket_blocks = 2;
+    auto plan = PlanTieredDeviceEviction(store, constraints, demand, &arena);
+    ASSERT_TRUE(plan && plan->gds && plan->gds->tiered);
+    const auto& tiered = *plan->gds->tiered;
+    EXPECT_EQ(tiered.host_copies, (std::vector<CacheKey>{second, first}));
+    EXPECT_EQ(tiered.host_kept, std::vector<CacheKey>{kept});
+    EXPECT_TRUE(tiered.losses.empty());
+    CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
+    auto op = transfers.StartEvictionStores();
+    ASSERT_TRUE(op);
+    transfers.CompleteWriteBack(op->op_id);
+    EXPECT_TRUE(store.RecoveryDependencies().At(history.Hash()).pending);
+    cache.Host().CacheHostBlock(destination, pending, std::nullopt);
+    earlier.reset();
+    EXPECT_TRUE(store.RecoveryDependencies().At(history.Hash()).ready);
+    CheckIndexedRoute(cache, history);
 }
 
 }  // namespace tokenspeed::test

@@ -37,6 +37,11 @@ public:
     // A demand per group: blocks in named buckets, blocks in any bucket, and
     // same-bucket pairs whose bucket the fit chooses (ShadowOccupancy::Fits).
     bool Fits(std::span<const BlockPlacementDemand> block_demands) const { return shadow_.Fits(block_demands); }
+    // The empty parents the demand still needs; zero exactly when it fits. A
+    // selection that leaves this unchanged did not bring the demand closer.
+    std::int64_t ParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
+        return shadow_.ParentShortfall(block_demands);
+    }
 
     void Remove(std::uint32_t group_id, CacheBlockLocation location) {
         shadow_.Remove(group_id, location);

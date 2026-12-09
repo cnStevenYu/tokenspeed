@@ -314,6 +314,12 @@ public:
         // so they stay as recent as every boundary that needs them.
         bool sink{false};
     };
+    struct PublicationSlots {
+        BlockRange blocks;
+        CacheBoundaryKind boundary_kind;
+        bool sink;
+    };
+    std::vector<PublicationSlots> CompletedSlotRanges(std::size_t group_index, const CompletedPages& completed) const;
     // What publishing `completed` covers in one group -- every newly hashed
     // page plus the tail's blocks of a prefix-closed group, the blocks holding
     // the window behind the newest boundary of a sliding group, slot 1 of a
@@ -335,6 +341,7 @@ public:
     // protect a pending recovery route but are never readable Host hits.
     const std::unordered_set<CacheKey, CacheKeyHash>& PendingHostKeys() const { return pending_host_keys_; }
 
+    bool HasReservedHostKeys() const { return !reserved_host_keys_.empty(); }
     bool HasReservedHostKey(const CacheKey& key) const { return reserved_host_keys_.contains(key); }
 
     // Drops every group, and with them the index entries holding the trees'
@@ -379,10 +386,6 @@ private:
     }
     // The keys one boundary holds across the groups (ForEachBoundaryKey).
     std::int32_t NumBoundaryKeys(std::int32_t tail_tokens) const;
-    // The key of table slot `block` of a History group at a publication point:
-    // its page's chain hash below the full pages, the tail hash from there on.
-    CacheKey historyBlockKey(std::size_t group_index, const CompletedPages& completed, std::int32_t block) const;
-
     friend class CacheEvictor;
     std::unordered_set<CacheKey, CacheKeyHash> pending_host_keys_;
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;

@@ -96,6 +96,46 @@ void Record(CheckpointTree& tree, const Checkpoint& point, CheckpointTree::Resid
     RecordFor(tree, point, residency, ++last_epoch);
 }
 
+TEST(CheckpointTree, RecoveryPointsReadLiveMetadataInPublicationOrder) {
+    CheckpointTree tree{kPage, /*leaf_distance=*/0};
+    const Checkpoint parent{Sequence(4)}, child{Sequence(9)};
+    Record(tree, child, kOnHost);
+    Record(tree, parent, kOnDevice);
+    tree.CommitWatermark(3);
+    tree.CommitHostWatermark(7);
+    tree.RecordUse(child.Hash());
+
+    auto points = tree.RecoveryPoints();
+    ASSERT_EQ(points.size(), 2u);
+    EXPECT_EQ(points[0].hash, child.Hash());
+    EXPECT_EQ(points[0].parent, parent.Hash());
+    EXPECT_FALSE(points[0].fresh);
+    EXPECT_DOUBLE_EQ(points[0].stamp, 3);
+    EXPECT_DOUBLE_EQ(points[0].host_stamp, 7);
+    EXPECT_EQ(points[1].hash, parent.Hash());
+    EXPECT_TRUE(points[1].fresh);
+    EXPECT_LT(points[0].sequence, points[1].sequence);
+
+    tree.Update(child.Hash(), kGone);
+    Record(tree, child, kOnBoth);
+    auto republished = tree.RecoveryPoints();
+    ASSERT_EQ(republished.size(), 2u);
+    EXPECT_EQ(republished.front().hash, parent.Hash());
+    EXPECT_EQ(republished.back().hash, child.Hash());
+    EXPECT_GT(republished.back().sequence, points[1].sequence);
+    EXPECT_TRUE(republished.back().fresh);
+    tree.Update(parent.Hash(), kGone);
+    auto surviving = tree.RecoveryPoints();
+    ASSERT_EQ(surviving.size(), 1u);
+    EXPECT_FALSE(surviving.front().parent);
+    tree.Clear();
+    EXPECT_TRUE(tree.RecoveryPoints().empty());
+    Record(tree, parent, kOnDevice);
+    auto reset = tree.RecoveryPoints();
+    ASSERT_EQ(reset.size(), 1u);
+    EXPECT_EQ(reset.front().sequence, 1u);
+}
+
 TEST(CheckpointTree, DistanceCountsRequestsToTheNearestLeaf) {
     CheckpointTree tree{kPage, /*leaf_distance=*/0};
     const Checkpoint a{Sequence(4)}, b{Sequence(8)}, c{Sequence(12)}, d{Sequence(16)};

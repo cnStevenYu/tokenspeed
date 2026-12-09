@@ -24,6 +24,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -102,6 +103,7 @@ public:
         node.stamp = watermark_;
         node.host_stamp = host_watermark_;
         node.sequence = ++publication_sequence_;
+        node.publication = publications_.insert(publications_.end(), &node);
         node.tail.assign(tokens.begin() + static_cast<std::ptrdiff_t>(full_tokens), tokens.end());
         // A shorter checkpoint published after longer ones on its path takes
         // them as children. Only an already interned prefix can have them.
@@ -269,17 +271,14 @@ public:
     std::vector<RecoveryPoint> RecoveryPoints() const {
         std::vector<RecoveryPoint> result;
         result.reserve(nodes_.size());
-        for (const auto& [hash, node] : nodes_) {
-            RecoveryPoint point{hash,
-                                node.parent ? std::optional{*node.parent->hash} : std::nullopt,
-                                node.num_tokens,
-                                node.stamp,
-                                node.host_stamp,
-                                node.fresh,
+        for (const auto* entry : publications_) {
+            const auto& node = *entry;
+            RecoveryPoint point{*node.hash,      node.parent ? std::optional{*node.parent->hash} : std::nullopt,
+                                node.num_tokens, node.stamp,
+                                node.host_stamp, node.fresh,
                                 node.sequence};
             result.push_back(std::move(point));
         }
-        std::ranges::sort(result, {}, &RecoveryPoint::sequence);
         return result;
     }
 
@@ -342,6 +341,7 @@ public:
         watermark_ = 0;
         host_watermark_ = 0;
         publication_sequence_ = 0;
+        publications_.clear();
         nodes_.clear();
         roots_.clear();
         tails_by_prior_.clear();
@@ -387,6 +387,7 @@ private:
         double host_stamp{0};
         bool fresh{true};
         std::uint64_t sequence{0};
+        std::list<const Node*>::iterator publication;
         RecoveryIndex::Registration recovery;
         std::shared_ptr<CheckpointLifecycle> production;
         // How many children report each value (index 0 unused).
@@ -577,6 +578,7 @@ private:
             }
         }
         releasePrefix(node.full_prefix);
+        publications_.erase(node.publication);
         nodes_.erase(it);
         refresh(parent);
     }
@@ -712,6 +714,7 @@ private:
     std::uint64_t publication_sequence_{0};
     std::int32_t prefix_granularity_;
     std::int32_t leaf_distance_;
+    std::list<const Node*> publications_;
     std::unordered_map<ContentHash, Node> nodes_;
     std::vector<Node*> roots_;
     std::unordered_map<ContentHash, std::unordered_set<Node*>> tails_by_prior_;

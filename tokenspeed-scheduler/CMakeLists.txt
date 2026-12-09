@@ -151,6 +151,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_PYTHON)
 endif()
 
 if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
+    enable_testing()
     FetchContent_Declare(
         googletest
         GIT_REPOSITORY https://github.com/google/googletest.git
@@ -241,6 +242,10 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     add_executable(tokenspeed_scheduler_hybrid_policy_benchmark tests/cpp/benchmark_hybrid_policy.cpp)
     target_link_libraries(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE tokenspeed_scheduler_core)
     target_include_directories(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE csrc tests/cpp)
+    add_test(NAME GdsCoverage.WriteThroughPressure
+        COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_write_through_coverage.py"
+                $<TARGET_FILE:tokenspeed_scheduler_hybrid_policy_benchmark> $<$<CONFIG:Release>:--check-scaling>
+        COMMAND_EXPAND_LISTS)
 
     add_executable(tokenspeed_scheduler_cache_scan_benchmark
         tests/cpp/benchmark_cache_scans.cpp

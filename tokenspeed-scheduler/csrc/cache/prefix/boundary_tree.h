@@ -382,6 +382,7 @@ public:
         const auto it = nodes_.Find(hash);
         return it == node_storage_.end() ? nullptr : &*it;
     }
+
     const Node* Find(const ContentHash& hash) const {
         const auto it = nodes_.Find(hash);
         return it == node_storage_.end() ? nullptr : &*it;

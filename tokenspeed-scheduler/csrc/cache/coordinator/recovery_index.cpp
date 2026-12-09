@@ -178,9 +178,6 @@ struct RecoveryIndex::Impl {
     std::vector<const CacheBlockRef*> device_pages;
     std::vector<std::uint32_t> device_groups;
     std::vector<std::weak_ptr<SessionCacheTag>> device_sessions;
-    std::weak_ptr<const RecoveryLayout> ordered_layout;
-    std::uint64_t ordered_revision{0};
-    std::vector<std::vector<std::size_t>> depth_order;
     // Records own the range DAG. An index slot stays with each live range;
     // a retired slot links to the next one without allocating at destruction.
     static constexpr auto kNoSlot = std::numeric_limits<std::size_t>::max();
@@ -972,29 +969,6 @@ std::shared_ptr<const RecoveryLayout> RecoveryIndex::Layout(std::span<const Leaf
     // Preview-only leaves must never enter the cached layout.
     return std::make_shared<RecoveryLayout>(std::move(leaves));
 }
-const std::vector<std::vector<std::size_t>>& RecoveryIndex::DeviceDepthOrder() const {
-    const auto layout = Layout({});
-    const auto& boundaries = impl_->store.Boundaries();
-    if (impl_->ordered_layout.lock() == layout && impl_->ordered_revision == boundaries.DepthRevision())
-        return impl_->depth_order;
-    std::unordered_map<std::int32_t, std::vector<std::size_t>> bands;
-    for (std::size_t p = 0; p < layout->Size(); ++p) {
-        const auto* node = boundaries.Find(layout->KeyAt(p).content_hash);
-        bands[node ? node->boundary_tokens : 0].push_back(p);
-    }
-    std::vector<std::vector<std::size_t>> order;
-    order.reserve(bands.size());
-    std::vector<std::int32_t> depths;
-    depths.reserve(bands.size());
-    for (const auto& item : bands) depths.push_back(item.first);
-    std::ranges::sort(depths, std::greater<>{});
-    for (auto depth : depths) order.push_back(std::move(bands.at(depth)));
-    impl_->depth_order = std::move(order);
-    impl_->ordered_layout = layout;
-    impl_->ordered_revision = boundaries.DepthRevision();
-    return impl_->depth_order;
-}
-
 std::span<const CacheBlockRef* const> RecoveryIndex::IndexedDevicePages() const {
     auto& impl = *impl_;
     const auto& pool = impl.store.DevicePool();

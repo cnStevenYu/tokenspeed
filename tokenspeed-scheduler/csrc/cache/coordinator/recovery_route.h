@@ -53,12 +53,10 @@ struct RecoveryRanges {
 // The index answers these three interval queries from subtree counts.
 enum class RecoveryScan { kDevice, kWithoutDevice, kHost };
 
-template <typename FirstMissing>
-std::optional<RecoveryRanges> ResolveRecoveryRanges(const CacheStore& store, std::int32_t tokens, bool allow_host,
-                                                    bool include_state, const FirstMissing& first_missing) {
+// Visit the same logical inputs for indexed recovery and a producer's tentative publication.
+template <typename Visit>
+bool VisitRecoveryWindows(const CacheStore& store, std::int32_t tokens, bool include_state, const Visit& visit) {
     const auto page = store.PrefixGranularity();
-    const auto full = tokens - tokens % page;
-    RecoveryRanges result{full, true, {}};
     for (auto group : store.MatchOrder()) {
         const auto state = store.GroupIsState(group);
         if (state && !include_state) continue;
@@ -70,15 +68,29 @@ std::optional<RecoveryRanges> ResolveRecoveryRanges(const CacheStore& store, std
         const auto sink =
             state ? CacheStore::BlockRange{0, 0} : store.SinkBlocksBelow(static_cast<std::int32_t>(group), window);
         for (const auto needed : {sink, window}) {
+            if (needed.first < needed.past_end && !visit(group, needed, grain, state)) return false;
+        }
+    }
+    return true;
+}
+
+template <typename FirstMissing>
+std::optional<RecoveryRanges> ResolveRecoveryRanges(const CacheStore& store, std::int32_t tokens, bool allow_host,
+                                                    bool include_state, const FirstMissing& first_missing) {
+    const auto page = store.PrefixGranularity();
+    const auto full = tokens - tokens % page;
+    RecoveryRanges result{full, true, {}};
+    const bool complete =
+        VisitRecoveryWindows(store, tokens, include_state, [&](auto group, auto needed, auto grain, bool state) {
             auto first = needed.first;
             while (first < needed.past_end) {
                 auto end = first_missing(group, first, needed.past_end, RecoveryScan::kDevice);
                 if (end > first) {
                     result.dependencies.push_back({group, first, end, CacheTier::kDevice});
                 } else {
-                    if (!allow_host) return std::nullopt;
+                    if (!allow_host) return false;
                     end = first_missing(group, first, needed.past_end, RecoveryScan::kWithoutDevice);
-                    if (first_missing(group, first, end, RecoveryScan::kHost) != end) return std::nullopt;
+                    if (first_missing(group, first, end, RecoveryScan::kHost) != end) return false;
                     result.dependencies.push_back({group, first, end, CacheTier::kHost});
                     result.device_only = false;
                     if (!state) {
@@ -89,8 +101,9 @@ std::optional<RecoveryRanges> ResolveRecoveryRanges(const CacheStore& store, std
                 }
                 first = end;
             }
-        }
-    }
+            return true;
+        });
+    if (!complete) return std::nullopt;
     return result;
 }
 

@@ -56,6 +56,9 @@ public:
         // The epoch the candidate ranks at, and its distance when aged.
         std::uint64_t rank_epoch{0};
         std::int32_t aged_distance{0};
+        // PrefixCacheIndex::EvictionMetadata::demoted, carried so a consumer
+        // ranking demoted copies first needs no second lookup of the entry.
+        bool demoted{false};
     };
 
     CacheEvictionCandidates(const std::vector<CacheGroup>& groups, const BlockPool& pool, CheckpointAging aging)
@@ -102,9 +105,10 @@ public:
 
     static bool Before(const Candidate& lhs, const Candidate& rhs) { return evictionKey(lhs) < evictionKey(rhs); }
 
-    // Every Candidate field is part of evictionKey, so candidates with equal
-    // keys are identical and the sorted sequence is unique: each way below
-    // reaches the same one. An epoch loaded in physical order is often
+    // evictionKey holds every Candidate field a rank depends on, down to the
+    // location, so candidates with equal keys stand for one entry and carry
+    // its remaining facts alike: the sorted sequence is unique and each way
+    // below reaches the same one. An epoch loaded in physical order is often
     // already in policy order, or reversed (a prefix written into ascending
     // pages leaves from the suffix).
     static void Sort(std::vector<Candidate>& candidates) {
@@ -473,7 +477,8 @@ private:
                                    const PrefixCacheIndex::EvictionMetadata* metadata) {
         Candidate candidate{.last_access_epoch = metadata ? metadata->last_access_epoch : 0,
                             .location = location,
-                            .group_id = group_id};
+                            .group_id = group_id,
+                            .demoted = metadata != nullptr && metadata->demoted};
         candidate.rank_epoch = candidate.last_access_epoch;
         const std::int32_t position = metadata ? metadata->logical_block_index : -1;
         const CacheBoundaryKind kind = metadata ? metadata->boundary_kind : CacheBoundaryKind::kChunk;

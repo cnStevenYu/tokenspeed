@@ -37,6 +37,7 @@ namespace tokenspeed {
 struct RecoveryInterval {
     std::size_t first;
     std::size_t past_end;
+    bool operator==(const RecoveryInterval&) const = default;
 };
 
 // Heavy-path coordinates for the current dependency forest. A checkpoint's

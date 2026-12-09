@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -32,11 +33,19 @@
 namespace tokenspeed {
 class CacheStore;
 class RecoveryLayout;
+class CacheBlockRef;
+class SessionCacheTag;
 
 struct RecoveryResidencyEvent {
     CacheKey key;
     CacheTier tier;
     bool present;
+    // The block this entry owns, so a Device page map can follow the entry
+    // without looking it up again. Its address outlives a relocation.
+    const CacheBlockRef* block{nullptr};
+    // The entry's session, for the demotion check a page map carries: a
+    // session's demotion dates its entries back without marking them.
+    std::weak_ptr<SessionCacheTag> session;
 };
 struct RecoveryPromiseEvent {
     CacheKey key;
@@ -188,7 +197,8 @@ public:
     class Residency {
     public:
         Residency() = default;
-        Residency(RecoveryIndex& index, const CacheKey& key, CacheTier tier);
+        Residency(RecoveryIndex& index, const CacheKey& key, CacheTier tier, const CacheBlockRef* block,
+                  const std::weak_ptr<SessionCacheTag>& session);
         Residency(const Residency&) = delete;
         Residency& operator=(const Residency&) = delete;
         Residency(Residency&& other) noexcept;
@@ -211,7 +221,20 @@ public:
     void Apply(const RecoveryPromiseEvent& event);
     const Entry& At(const ContentHash& hash) const;
     std::vector<Leaf> Leaves() const;
+    bool HasLeaf(const CacheKey& key) const;
     std::shared_ptr<const RecoveryLayout> Layout(std::span<const Leaf> publication_leaves) const;
+    // One borrowed Device ref per committed leaf position. An empty view also
+    // covers unregistered or demoted pages, which require the ordered census.
+    std::span<const CacheBlockRef* const> IndexedDevicePages() const;
+    // The group of each position's Device key, for a plan that reads the page
+    // map: the layout answers the same in two dependent lookups, this in one.
+    // Empty together with IndexedDevicePages.
+    std::span<const std::uint32_t> IndexedDeviceGroups() const;
+    // Visit same-key published Device/Host copies, deepest boundary first.
+    void VisitDeviceMirrors(const std::function<bool(const CacheKey&)>& visit) const;
+    // Host sources used by currently available routes containing any migrating key.
+    // A partial-tail route requires the full planner's exact range resolution.
+    std::optional<std::vector<CacheKey>> HostDependenciesForMigration(std::span<const CacheKey> keys) const;
     Stats GetStats() const;
 
 private:

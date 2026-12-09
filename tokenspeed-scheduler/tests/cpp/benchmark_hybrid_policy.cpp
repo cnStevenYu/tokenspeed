@@ -22,11 +22,14 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <string_view>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -35,6 +38,7 @@
 #include "cache/coordinator/gds_tiered.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache_test_access.h"
+#include "core/profile_span.h"
 
 using namespace tokenspeed;
 
@@ -52,7 +56,7 @@ std::int64_t ThreadCpuTimeNs() {
     return static_cast<std::int64_t>(time.tv_sec) * 1000000000 + time.tv_nsec;
 }
 
-std::uint64_t PlanSignature(const CacheStore& store, const PlannedEviction& eviction) {
+std::uint64_t PlanSignature(const CacheStore& store, const PlannedEviction& eviction, bool include_host_holds) {
     std::vector<std::string> entries;
     const auto key_text = [](const CacheKey& key) {
         return std::to_string(key.group_id) + ":" + key.content_hash.ToString() + ":" + std::to_string(key.page_offset);
@@ -72,6 +76,8 @@ std::uint64_t PlanSignature(const CacheStore& store, const PlannedEviction& evic
             entries.push_back("H:" + key_text(*member.key));
         }
         for (const auto& key : plan.host_copies) entries.push_back("C:" + key_text(key));
+        if (include_host_holds)
+            for (const auto& key : plan.host_kept) entries.push_back("K:" + key_text(key));
         for (const auto& hash : plan.losses) entries.push_back("L:" + hash.ToString());
         for (const auto& hash : plan.fresh_rejections) entries.push_back("R:" + hash.ToString());
         entries.push_back("WD:" + std::to_string(DoubleBits(plan.stats.watermark)));
@@ -85,6 +91,59 @@ std::uint64_t PlanSignature(const CacheStore& store, const PlannedEviction& evic
     }
     return signature;
 }
+// Each branch ends in a pending suffix followed by a broken suffix. Missing
+// one KV slot per checkpoint lets descendants share the same unavailable inputs.
+struct PressureFixture {
+    int pending_points;
+    int broken_points;
+    bool acknowledge;
+    std::vector<CacheBlockRef> destinations;
+    std::vector<CacheEvictor::PendingHostStore> stores;
+
+    void Apply(CacheCoordinator& cache, BlockPool& host, const std::vector<std::vector<std::string>>& histories,
+               int points_per_branch, int pages_per_point) {
+        auto& store = cache.Store();
+        const int branches = static_cast<int>(histories.size());
+        for (int b = 0; b < branches; ++b) {
+            // Distribute both populations without rounding their global counts.
+            const int unavailable =
+                (pending_points + broken_points) / branches + (b < (pending_points + broken_points) % branches);
+            const int broken = broken_points / branches + (b < broken_points % branches);
+            const RecoveryIndex::MutationBatch updates{store.RecoveryDependencies()};
+            for (int i = points_per_branch - unavailable; i < points_per_branch; ++i) {
+                const CacheKey key{.group_id = 0, .content_hash = ContentHash{histories[b][i * pages_per_point]}};
+                const auto loc = store.LocationOf(store.DevicePool(), 0, key);
+                FatalCheck(loc.has_value(), "pressure source exists on Device");
+                if (i < points_per_branch - broken) {
+                    destinations.push_back(host.AcquireBlock(0));
+                    auto* node = store.Boundaries().Find(key.content_hash);
+                    FatalCheck(node != nullptr, "a reserved write has a boundary");
+                    stores.emplace_back(cache.Evictor(), *node, key, false, true);
+                    if (acknowledge) {
+                        cache.Host().CacheHostBlock(destinations.back(), key, std::nullopt);
+                        stores.back().reset();
+                    }
+                }
+                FatalCheck(CacheCoordinatorTestAccess::EvictAloneInto(
+                               cache, 0, *loc, &CacheEvictor::DeviceEvictionStats::admission, nullptr),
+                           "the pressure fixture removes an unowned KV source");
+            }
+        }
+        const auto stats = store.RecoveryDependencies().GetStats();
+        const auto expected_pending = static_cast<std::size_t>(acknowledge ? 0 : pending_points);
+        FatalCheck(stats.pending == expected_pending && stats.broken == static_cast<std::size_t>(broken_points) &&
+                       stats.ready + stats.broken + stats.pending == stats.points && stats.device_ready == 0,
+                   "recovery states match the requested pressure population");
+    }
+};
+
+std::map<std::string_view, std::pair<std::size_t, std::int64_t>> spans;
+
+void CountSpan(const char* name, std::int64_t begin_ns, std::int64_t end_ns) {
+    auto& [calls, ns] = spans[name];
+    ++calls;
+    ns += end_ns - begin_ns;
+}
 }  // namespace
 
 // Compare read-only admission plans on an unchanged populated checkpoint chain.
@@ -92,31 +151,49 @@ std::uint64_t PlanSignature(const CacheStore& store, const PlannedEviction& evic
 // not a populated large Host cache or a complete scheduler round. Mirrored
 // and partial publish Host copies of all or half the checkpoint chain.
 int main(int argc, char** argv) {
-    if (argc != 9) {
-        std::cerr << "usage: hybrid_policy_benchmark lru|gds none|blocked|free|mirrored|partial|mixed|mixed_blocked "
-                     "points iterations "
-                     "kv_blocks checkpoint_pages branches warmups\n";
+    if (argc != 9 && argc != 10 && argc != 14) {
+        std::cerr
+            << "usage: hybrid_policy_benchmark lru|gds none|blocked|free|mirrored|partial|mixed|mixed_blocked|pressure "
+               "points iterations "
+               "kv_blocks checkpoint_pages branches warmups [write_back|write_through] [pending_points broken_points "
+               "free_host pending|acked]\n";
         return 2;
     }
     const std::string policy = argv[1], host_mode = argv[2];
     const int points = std::stoi(argv[3]), iterations = std::stoi(argv[4]), kv_blocks = std::stoi(argv[5]),
               checkpoint_pages = std::stoi(argv[6]), branches = std::stoi(argv[7]), warmups = std::stoi(argv[8]);
+    const bool pressure = host_mode == "pressure";
+    if (pressure != (argc == 14)) return 2;
     if ((policy != "lru" && policy != "gds") ||
-        (host_mode != "none" && host_mode != "blocked" && host_mode != "free" && host_mode != "mirrored" &&
+        (!pressure && host_mode != "none" && host_mode != "blocked" && host_mode != "free" && host_mode != "mirrored" &&
          host_mode != "partial" && host_mode != "mixed" && host_mode != "mixed_blocked") ||
         points < 2 || points > 100000 || iterations <= 0 || iterations > 100000 || kv_blocks < 1 ||
         kv_blocks > 100000 || checkpoint_pages < 1 || checkpoint_pages > 100000 || branches < 1 || branches > points ||
         points % branches != 0 || warmups < 0 || warmups > 100000)
         return 2;
-    const bool write_back = host_mode != "none";
+    const bool has_host = host_mode != "none";
+    // Preserve the original eight-argument workload for existing benchmark runs.
+    const std::string write_policy = argc >= 10 ? argv[9] : (has_host ? "write_back" : "write_through");
+    if ((write_policy != "write_back" && write_policy != "write_through") ||
+        (!has_host && write_policy == "write_back"))
+        return 2;
+    const bool write_back = write_policy == "write_back";
     constexpr std::int32_t page = 4;
     const bool mixed = host_mode == "mixed" || host_mode == "mixed_blocked";
     const int branch_points = points / branches;
     const int host_points = host_mode == "mirrored" || mixed ? points : host_mode == "partial" ? points / 2 : 0;
     const auto history_pages = static_cast<std::int64_t>(points) * checkpoint_pages;
     const auto device_parents = static_cast<std::int64_t>(points) * (2LL * checkpoint_pages + 2) + 32;
+    const int pending = pressure ? std::stoi(argv[10]) : 0;
+    const int broken = pressure ? std::stoi(argv[11]) : 0;
+    const int free_host = pressure ? std::stoi(argv[12]) : 0;
+    if (pending < 0 || broken < 0 || pending > points - broken || free_host < 0 ||
+        (policy == "lru" && (pending || broken)) ||
+        (pressure && std::string_view(argv[13]) != "pending" && std::string_view(argv[13]) != "acked"))
+        return 2;
     const auto host_parents =
-        static_cast<std::int64_t>(host_points) * (static_cast<std::int64_t>(checkpoint_pages) + 1) + 16;
+        pressure ? static_cast<std::int64_t>(points) + pending + free_host
+                 : static_cast<std::int64_t>(host_points) * (static_cast<std::int64_t>(checkpoint_pages) + 1) + 16;
     const auto branch_pages = history_pages / branches;
     if (branch_pages > std::numeric_limits<std::int32_t>::max() / page ||
         device_parents > std::numeric_limits<std::int32_t>::max() ||
@@ -127,8 +204,8 @@ int main(int argc, char** argv) {
     const std::array specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = page},
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0}};
-    auto cache = MakeCoordinator(specs, page, device, false, write_back ? &host : nullptr, nullptr, nullptr, false,
-                                 write_back, 0);
+    auto cache =
+        MakeCoordinator(specs, page, device, false, has_host ? &host : nullptr, nullptr, nullptr, false, write_back, 0);
     if (policy == "gds") cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
     const auto& store = CacheCoordinatorTestAccess::Store(cache);
     std::vector<std::vector<std::string>> histories(static_cast<std::size_t>(branches));
@@ -170,7 +247,7 @@ int main(int argc, char** argv) {
                                                 std::nullopt);
                 }
         }
-        const int backed_states = mixed ? branch_points : backed_points;
+        const int backed_states = (mixed || pressure) ? branch_points : backed_points;
         for (int i = 1; i <= backed_states; ++i) {
             auto block = host.AcquireBlock(1);
             cache.Host().CacheHostBlock(
@@ -180,7 +257,7 @@ int main(int argc, char** argv) {
                 std::nullopt);
         }
     }
-    if (mixed) {
+    if (mixed || pressure) {
         for (const auto& hashes : histories)
             for (int i = 1; i <= branch_points; ++i) {
                 const CacheKey state{
@@ -196,6 +273,24 @@ int main(int argc, char** argv) {
             const auto stats = store.RecoveryDependencies().GetStats();
             FatalCheck(stats.device_ready == 0 && stats.ready == static_cast<std::size_t>(points),
                        "mixed points recover through Host State and Device KV");
+        }
+    }
+    PressureFixture fixture{pending, broken, pressure && std::string_view(argv[13]) == "acked", {}, {}};
+    if (pressure) {
+        if (policy == "gds") {
+            fixture.Apply(cache, host, histories, branch_points, checkpoint_pages);
+            const auto stats = store.RecoveryDependencies().GetStats();
+            std::cerr << "pressure_state," << stats.ready << ',' << stats.device_ready << ',' << stats.pending << ','
+                      << stats.broken << ',' << store.PendingHostKeys().size() << ',' << host.NumEmptyLcmBlocks()
+                      << '\n';
+        }
+        FatalCheck(host.NumEmptyLcmBlocks() == free_host, "Host destinations consume real capacity before ACK");
+        if (pending == 0 && broken == 0) {
+            const auto& kv = store.Groups()[0].Index();
+            const auto& state = store.Groups()[1].Index();
+            FatalCheck(kv.NumEntries(device) == history_pages && state.NumEntries(device) == 0 &&
+                           kv.NumEntries(host) == 0 && state.NumEntries(host) == points,
+                       "both policies start with the same Device KV and Host State layout");
         }
     }
     std::vector<CacheBlockRef> device_pins, host_pins;
@@ -230,10 +325,23 @@ int main(int argc, char** argv) {
         std::cerr << "sample_us," << i << ',' << timings[i] << ',' << cpu_timings[i] << '\n';
     std::ranges::sort(timings);
     std::ranges::sort(cpu_timings);
+    const bool profile = pressure || std::getenv("TS_BENCH_PROFILE") != nullptr;
+    if (profile) SetProfileSpanSink(CountSpan);
     auto verification = planAdmission(store, CheckpointAging{}, cache.Prober().ProbePrefix({}), demand, std::nullopt,
                                       std::nullopt, {}, {}, write_back);
+    if (profile) {
+        SetProfileSpanSink(nullptr);
+        for (const auto& [name, sample] : spans)
+            std::cerr << "profile," << name << ',' << sample.first << ',' << sample.second << '\n';
+    }
     FatalCheck(verification.has_value(), "benchmark verification plan fits");
-    const auto signature = PlanSignature(store, verification->eviction);
+    const auto signature = PlanSignature(store, verification->eviction, pressure);
+    if (const auto& gds = verification->eviction.gds; gds && gds->tiered) {
+        const auto& plan = *gds->tiered;
+        std::cerr << "tiered_plan," << plan.device_removals.size() << ',' << plan.host_removals.size() << ','
+                  << plan.host_copies.size() << ',' << plan.losses.size() << ',' << plan.fresh_rejections.size()
+                  << '\n';
+    }
     const auto stats = store.RecoveryDependencies().GetStats();
     const auto quantile = [&](std::size_t percent) { return timings[(timings.size() - 1) * percent / 100]; };
     std::cout

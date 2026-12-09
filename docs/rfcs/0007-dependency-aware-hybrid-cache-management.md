@@ -14,8 +14,9 @@ leave.
 Add `--prefix-cache-evict-policy {lru,gds}`, with `lru` as the default.
 The least recently used (LRU) policy, selected by `lru`, preserves the existing
 aged/retention ranking, segment selection, cascades, block minimization, Host
-allocation, and write-back settlement. Default and explicit LRU must agree, and
-adding GDS must not change that baseline behavior.
+allocation, and write-back settlement. Default and explicit LRU must agree.
+The logical-block source-selection refactor below is shared by both policies;
+GDS must not replace LRU's retention ranking or ownership lifecycle.
 With Disk, both policies retain the separately implemented RFC 0006
 clean-before-dirty Host placement. `gds` implements a FlashStates-inspired
 GreedyDual-Size (GDS) policy: rank recovery points by the recomputation they
@@ -250,24 +251,29 @@ recoverable even though neither tier independently contains all its
 components. It also prevents pending metadata from being mistaken for a
 completed hit.
 
-The route follows the [Host-suffix rule][host-suffix]. At `T=p+t`, with p
-the full-page boundary, all attention groups share one split F. Required
-history below F comes from Device; required history from F to p comes from
-Host. A partial KV tail comes whole from one tier; each State group at T
-can independently use Device or Host. Sliding-window attention (SWA) windows
-and sinks can lower F, requiring additional Host history. A per-key union in
-`Device / Host / Device` order does not establish a legal route.
+The route uses one source per required logical block at the same boundary T.
+Prefer a readable Device copy, then Host. Required history must have no missing
+block; every State group must provide its exact checkpoint at T, and all
+required window, sink and partial-tail blocks must be present. Device and Host
+runs may alternate. Their logical offsets, rather than a common tier split,
+determine where admission installs each block and which Host destinations it
+reserves. A partial tail keeps its exact content identity and writable private
+destinations even when its blocks use different source tiers.
+
+The earlier Host-suffix rule reflected the matcher and allocator's compact
+Device-prefix/Host-suffix representation. Alternating sources require the shared
+matcher, recovery resolver, capacity accounting and page-table assembly to use
+logical slots together; changing only the eviction proof would be incorrect.
+LRU and GDS use this same source-selection contract. Retention ranking,
+ownership and transfer lifetimes remain independent of that representation.
 
 For Disk discovery, use the existing
-[`ReserveStoragePrefix -> ProbeHostSuffix` hook][storage-reservation]:
-published Disk keys may stand in for missing **Host-side** keys. Retain the
-physical source of each range and the exact keys that must be read. After
-prefetch the route still has one Device prefix and one Host suffix, including
-whole tails and exact State identities. This is not arbitrary three-tier
-stitching, and ordinary admission must not expose a Disk key as a ready Host
-hit. For example, a Disk-only ancestor plus Host suffix and State is
-Disk-recoverable, not broken; the existing [Disk tests][disk-tests] exercise
-this case.
+[`ReserveStoragePrefix -> ProbeHostSuffix` hook][storage-reservation]: published
+Disk keys may stand in for missing Host inputs. Retain their physical source
+and exact read set. Prefetch reserves Host destinations and holds warm inputs;
+only completed reads become ready Host hits, and ordinary admission probes
+again. A resident Device block can remain between Host inputs without an
+unnecessary read or copy. Unfinished Disk writes provide no readable source.
 
 Keep physical residency separate from readiness and promises. Shared range
 summaries track Device, Host and Disk presence, reserved Host capacity, and
@@ -289,7 +295,7 @@ copy dirty or break many descendant routes; recompute their fallback, benefit,
 exclusive relief, and cleaning eligibility before choosing another victim.
 It neither refreshes reuse stamps nor advances a memory-tier watermark.
 BoundaryTree's dead test remains a structural check; alive is not by itself
-proof of an executable Host-suffix route. Never collect a Host component as
+proof of an executable recovery route. Never collect a Host component as
 an orphan merely because its only route needs a Disk read.
 
 The index owns metadata, not cache blocks. `CacheBlockRef`, request/FSM
@@ -595,7 +601,7 @@ logical loss, stopping when demand fits or the eligible census is exhausted.
 A release is safe only if every previously usable recovery point still has a
 legal route through existing residency or destination-backed pending copies;
 it creates no new Host demand. A same-key Host copy alone is insufficient:
-the remaining history, windows, whole tail and State groups must still satisfy
+the remaining history, windows, exact tail blocks and State groups must still satisfy
 the shared resolver. If these releases fund the real demand, commit them
 without migration, logical loss, fresh rejection or watermark advancement.
 Within this pass, use explicit demotion and then depth as deterministic
@@ -608,7 +614,7 @@ copies avoid unnecessary suffix copies. Host placement uses free space,
 dead/orphan or safe Device-covered copies, then safe Disk-clean copies, before
 logical losses.
 Clean means the same namespace/key is already published on Disk. Validate
-the affected routes, whole-tail/State closure and holds before removing it.
+the affected routes, complete tail/State dependencies and holds before removing it.
 Real group/bucket and paired-demand `Fits` checks govern both tiers; numerical
 relief alone cannot prove fit. The clean-before-dirty classification also
 applies to LRU, whose existing planner, dirty ordering and settlement remain
@@ -695,8 +701,7 @@ Reservations, pending registrations and preservation holds have RAII owners.
 A required `PendingHostStore` consumes its reservations directly; the drain
 cannot reject it through a second Host admission. Pending recovery is a
 preservation promise, not a readable hit. W_H may include components whose
-Device copies stay: completing the common Host suffix can require more than
-F_D. K_H protects existing Host support until the migration completes.
+Device copies stay: a surviving route may require Host inputs beyond F_D. K_H protects existing Host support until the migration completes.
 
 Score order and physical release/transfer order are distinct. Commit whole
 GDS decisions; legacy block-level Minimize cannot trim one without replanning
@@ -777,7 +782,7 @@ change:
 | The in-forward flag implies production, natural-point filtering, and superseded demotion. | Resolve explicit production configuration, publication rules, and retention hints once. Preserve current targets/filters and default LRU behavior; route hints by cause and tier, suppressing superseded hints on both GDS tiers while preserving explicit peer handoff. |
 | Chunk shaping, extra-block demand, and production metadata are spread across scheduling and runtime. | Return an explicit materialization plan, revalidate it after chunk/capacity changes, and preserve the existing same-target chunk-end fallback. Keep current runtime adapters and producer routes. |
 | Planned outputs and publication are described as one operation. | Represent producer progress and owning outputs separately from the publication descriptor; allocated or unwritten outputs must never become ready cache entries. |
-| Lineage and per-entry metadata do not directly expose policy recovery dependencies. | Add non-owning recovery metadata and typed events, reuse existing lineage, and share dependency/Host-suffix queries with `PrefixProber`. |
+| Lineage and per-entry metadata do not directly expose policy recovery dependencies. | Add non-owning recovery metadata and typed events, reuse existing lineage, and share logical-block dependency queries with `PrefixProber`. |
 | Cascade removal is partly implicit in `CacheEvictor`, and dead collection is enabled through write-back. | GDS returns explicit removal closures and actual released locations, with dependency cleanup independent of write-back. Keep LRU cascades unchanged. |
 | Victim records double as Host write-back segments. | Separate target-tier removal, F_D, W_H, K_H, and write-back/discard disposition. Construct records in dependency order, independently of GDS ordering. |
 | Host allocation follows Device removal in the eviction drain. | Under GDS, reserve required Host destinations in a joint overlay before Device removal and admit optional write-through copies without logical loss. Preserve LRU's drain-time Host allocation and settlement. |
@@ -866,7 +871,7 @@ is grounded in the implementation.
 - [RFC 0004: Sharing cached prefixes between engines][peer-rfc].
 - [RFC 0006: Disk tier][disk-rfc]; [Disk read/cleaning lifecycle][disk-manager];
   [storage reservation and Host-hit hook][storage-reservation]; [Disk behavior tests][disk-tests].
-- [Cache concepts and layering][cache-design]; [Host-suffix matching][host-suffix].
+- [Cache concepts and layering][cache-design]; [Joint Device/Host matching][host-suffix].
 - [Checkpoint scheduling and allocation][checkpoint-schedule]; [runtime output contract][checkpoint-runtime]; [progress/publication][checkpoint-progress]; [configuration coupling][checkpoint-config].
 - [Device admission planning][admission]; [eviction recording and segment merge][evictor].
 - [Host segment placement][host-placement]; [write-back drain][write-back]; [Host settlement][settlement].

@@ -49,6 +49,10 @@ LRU's signature covers Device victims; Host settlement happens at commit.
 Model numerics and NPU TTFT need separate serving validation using the same
 PD configuration as calibration and the original workload.
 
+`GdsCopyOnlyPressure.*` covers copy-only priority with Disk, partial mirrors,
+and deferred peer releases. `PersistentRecovery.DeviceSessionsRetireWhenTheirLastDeviceCopyLeaves`
+checks repeated Device replacement while Host keeps the logical layout alive.
+
 ### Device pressure during Host write-back
 
 The `pressure` layout builds independent checkpoint chains with Full KV on

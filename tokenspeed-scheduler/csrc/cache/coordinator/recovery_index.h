@@ -95,14 +95,14 @@ public:
         std::size_t disk_recoverable;
         std::uint64_t disk_route_losses;
     };
-    // Plan-local coverage of diskless routes. Physical proposals can skip
-    // required keys before verifying an entire cut in a recovery view.
+    // Plan-local source protection. Physical proposals skip required keys
+    // before verifying an entire cut in a recovery view.
     class View;
     class PlacementProtection {
     public:
         PlacementProtection(const RecoveryIndex& index, CacheTier tier);
         // Protect the Device blocks that keep each available route
-        // usable, including reserved Host copies and the view's publications.
+        // usable, including Disk, reserved Host copies and the view's publications.
         explicit PlacementProtection(const View& view);
         ~PlacementProtection();
         bool Required(const CacheKey& key);

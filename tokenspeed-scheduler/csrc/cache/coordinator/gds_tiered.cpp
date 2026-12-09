@@ -262,6 +262,7 @@ public:
         // Releasing every eligible Device copy has to be able to satisfy the
         // demand; otherwise no disposition can.
         if (!AllEligibleDeviceFits()) return false;
+        ReleaseSafeDeviceCopies();
         while (!Fits(0))
             // The score order refuses devices a pinned State or a shared page
             // keeps alive. Physical capacity still cuts the demand out of the
@@ -559,7 +560,7 @@ private:
                                                   : nullptr;
             for (std::size_t pos = 0; pos < device_pages_.size(); ++pos) {
                 const auto* page = device_pages_[pos];
-                bool eligible = page != nullptr && page->unique();
+                bool eligible = page != nullptr && page->unique() && !work_.removed[0].contains(pos);
                 if (eligible && protected_locations != nullptr)
                     eligible = !protected_locations->contains((*page)->Location());
                 index->eligible[pos] = eligible;
@@ -1450,6 +1451,45 @@ private:
         });
     }
 
+    // Exhaust copy-only relief before any migration or logical loss. Lower
+    // copies stay unchanged throughout this pass, so one protection mask
+    // proves the entire cut, including Disk and reserved Host inputs.
+    void ReleaseSafeDeviceCopies() {
+        ProfileSpan span{"Planner::ReleaseSafeDeviceCopies"};
+        EnsureLayout();
+        RecoveryIndex::PlacementProtection required{work_.view};
+        std::vector<std::size_t> candidates;
+        const auto consider = [&](std::size_t c) {
+            const auto copy = CopyInfo(0, c);
+            if (copy.key != nullptr && required.Required(*copy.key)) return;
+            if (copy.key != nullptr && protection_ != nullptr && protection_->Required(*copy.key)) return;
+            candidates.push_back(c);
+        };
+        if (UsingDeviceView()) {
+            for (std::size_t pos = 0; pos < device_pages_.size(); ++pos) {
+                const auto* page = device_pages_[pos];
+                if (page == nullptr || !page->unique() || work_.removed[0].contains(pos)) continue;
+                if (constraints_ != nullptr && constraints_->protected_locations.contains((*page)->Location()))
+                    continue;
+                consider(pos);
+            }
+        } else {
+            for (std::size_t c = 0; c < components_[0].size(); ++c)
+                if (!work_.removed[0].contains(c)) consider(c);
+        }
+        const auto rank = [&](std::size_t c) {
+            const auto copy = CopyInfo(0, c);
+            return std::tuple{!copy.demoted, -Depth(copy.key), !store_.GroupIsState(copy.group), copy.group, c};
+        };
+        std::ranges::sort(candidates, {}, rank);
+        std::vector<RecoveryIndex::View::Change> changes;
+        for (const auto c : candidates) {
+            if (Fits(0)) break;
+            if (auto change = RecordRemoval(0, c)) changes.push_back(*change);
+        }
+        ApplyChanges(changes);
+    }
+
     // Physical capacity picks this cut independently of route availability.
     // Removing more Device copies cannot restore a lost route. Resolve the
     // union once and account for each lost checkpoint in the final overlay.
@@ -2114,6 +2154,8 @@ std::shared_ptr<TieredGdsPlan> SelectPublishedMirrors(const CacheStore& store,
                                                       std::span<const BlockPlacementDemand> demands,
                                                       std::chrono::steady_clock::time_point started) {
     const auto& device = store.DevicePool();
+    for (const auto& group : store.Groups())
+        if (group.Index().HasDemotedEntries(device)) return nullptr;
     CacheEvictionPlan capacity{device, store.Groups()};
     auto plan = std::make_shared<TieredGdsPlan>();
     bool fits = false;
@@ -2123,7 +2165,7 @@ std::shared_ptr<TieredGdsPlan> SelectPublishedMirrors(const CacheStore& store,
         const auto location = store.LocationOf(device, group, key);
         const auto& index = store.Groups()[group].Index();
         if (!location || constraints.protected_locations.contains(*location) ||
-            constraints.request_reclaim_locations.contains(*location) || !index.UnpinnedCandidateAt(device, *location))
+            constraints.request_reclaim_locations.contains(*location) || !index.OrderedCandidateAt(device, *location))
             return ++skipped < 256;
         capacity.Remove(group, *location);
         plan->device_removals.push_back({group, *location, key, false});

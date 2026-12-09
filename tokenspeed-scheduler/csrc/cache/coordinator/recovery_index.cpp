@@ -31,6 +31,7 @@
 #include <bit>
 #include <limits>
 #include <list>
+#include <map>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -177,7 +178,47 @@ struct RecoveryIndex::Impl {
     bool device_pages_complete{false};
     std::vector<const CacheBlockRef*> device_pages;
     std::vector<std::uint32_t> device_groups;
-    std::vector<std::weak_ptr<SessionCacheTag>> device_sessions;
+    using DeviceSessionCounts =
+        std::map<std::weak_ptr<SessionCacheTag>, std::size_t, std::owner_less<std::weak_ptr<SessionCacheTag>>>;
+    // Each cached Device position owns one membership in the session census.
+    // Replacing or removing the position retires its old membership.
+    class DeviceSessionUse {
+    public:
+        DeviceSessionUse() = default;
+        DeviceSessionUse(DeviceSessionCounts& counts, const std::weak_ptr<SessionCacheTag>& session) {
+            if (session.expired()) return;
+            const auto entry = counts.try_emplace(session, 0).first;
+            ++entry->second;
+            counts_ = &counts;
+            entry_ = entry;
+        }
+        ~DeviceSessionUse() { Reset(); }
+        DeviceSessionUse(const DeviceSessionUse&) = delete;
+        DeviceSessionUse& operator=(const DeviceSessionUse&) = delete;
+        DeviceSessionUse(DeviceSessionUse&& other) noexcept
+            : counts_{std::exchange(other.counts_, nullptr)}, entry_{other.entry_} {}
+        DeviceSessionUse& operator=(DeviceSessionUse&& other) noexcept {
+            if (this != &other) {
+                Reset();
+                counts_ = std::exchange(other.counts_, nullptr);
+                entry_ = other.entry_;
+            }
+            return *this;
+        }
+
+    private:
+        void Reset() noexcept {
+            if (counts_ == nullptr) return;
+            _assert(entry_->second > 0, "a Device position owns its session membership");
+            if (--entry_->second == 0) counts_->erase(entry_);
+            counts_ = nullptr;
+        }
+        DeviceSessionCounts* counts_{nullptr};
+        DeviceSessionCounts::iterator entry_{};
+    };
+    // The census outlives the owning memberships in the position array.
+    DeviceSessionCounts device_session_counts;
+    std::vector<DeviceSessionUse> device_sessions;
     // Records own the range DAG. An index slot stays with each live range;
     // a retired slot links to the next one without allocating at destruction.
     static constexpr auto kNoSlot = std::numeric_limits<std::size_t>::max();
@@ -469,9 +510,10 @@ struct RecoveryIndex::Impl {
             _assert(device_pages[*position] == nullptr, "a joining Device page fills a free position");
             device_pages[*position] = event.block;
             device_groups[*position] = event.key.group_id;
-            if (!event.session.expired()) device_sessions.push_back(event.session);
+            device_sessions[*position] = DeviceSessionUse{device_session_counts, event.session};
         } else {
             device_pages[*position] = nullptr;
+            device_sessions[*position] = {};
         }
     }
 
@@ -677,10 +719,9 @@ struct RecoveryIndex::View::State {
 
 RecoveryIndex::PlacementProtection::PlacementProtection(const View& view)
     : state_{std::make_unique<State>(*view.state_->index)} {
-    _assert(!state_->index.store.DiskPool(), "Device availability protection uses a diskless view");
     for (const auto& [hash, record] : state_->index.records)
         if (view.At(hash).Available())
-            state_->ProtectDevice(*record, kHostPending,
+            state_->ProtectDevice(*record, kHostDiskPending,
                                   [&](const Impl::Node& node) -> const Counts& { return view.state_->Counts(node); });
 }
 
@@ -984,7 +1025,8 @@ std::span<const CacheBlockRef* const> RecoveryIndex::IndexedDevicePages() const 
     if (rebuild) {
         std::vector<const CacheBlockRef*> pages(layout->Size());
         std::vector<std::uint32_t> groups_at(layout->Size());
-        std::unordered_set<SessionCacheOwner> sessions;
+        impl.device_sessions.clear();
+        impl.device_sessions.resize(layout->Size());
         bool complete = true;
         for (const auto& group : groups) {
             group.Index().VisitIndexedBlocks(
@@ -995,12 +1037,14 @@ std::span<const CacheBlockRef* const> RecoveryIndex::IndexedDevicePages() const 
                     } else {
                         pages[*pos] = &ref;
                         groups_at[*pos] = key.group_id;
+                        impl.device_sessions[*pos] = Impl::DeviceSessionUse{impl.device_session_counts, session};
                     }
-                    if (session) sessions.insert(session);
                 });
         }
-        if (!complete) pages.clear();
-        impl.device_sessions.assign(sessions.begin(), sessions.end());
+        if (!complete) {
+            pages.clear();
+            impl.device_sessions.clear();
+        }
         impl.device_pages = std::move(pages);
         impl.device_groups = std::move(groups_at);
         impl.device_layout = layout;
@@ -1008,8 +1052,8 @@ std::span<const CacheBlockRef* const> RecoveryIndex::IndexedDevicePages() const 
     }
     // Sharing may clear a session tag. A stale demotion only forces the
     // general walk. New entries always advance the membership version.
-    for (const auto& tag : impl.device_sessions)
-        if (const auto session = tag.lock(); session && session->demoted) return {};
+    for (const auto& entry : impl.device_session_counts)
+        if (const auto session = entry.first.lock(); session && session->demoted) return {};
     return impl.device_pages;
 }
 

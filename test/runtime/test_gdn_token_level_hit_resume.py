@@ -75,6 +75,7 @@ def _scheduler(ts, make_config):
             prefix_cache_evict_policy="lru",
             prefix_cache_gds_prefill_cost=None,
             prefix_cache_gds_disk_block_costs=(),
+            prefix_cache_gds_host_cost_divisor=None,
             evict_host_tail_checkpoints_first=False,
             num_device_pages=65,
             max_scheduled_tokens=256,

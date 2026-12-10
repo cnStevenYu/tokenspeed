@@ -237,6 +237,17 @@ struct CacheCoordinatorTestAccess {
     }
 };
 
+// A fixed, explicit IO model for existing cache fixtures. New score tests
+// supply their own per-group costs when comparing recovery alternatives.
+inline PrefixCacheEvictionConfig GdsForTest(const CacheStore& store, PrefillCost cost, std::vector<double> disk_costs) {
+    const auto host_divisor = store.HostPool() ? std::optional<double>{1024} : std::nullopt;
+    return PrefixCacheEvictionConfig::Gds(cost, host_divisor, std::move(disk_costs));
+}
+inline PrefixCacheEvictionConfig GdsForTest(const CacheCoordinator& coordinator, PrefillCost cost,
+                                            std::vector<double> disk_costs) {
+    return GdsForTest(coordinator.Store(), cost, std::move(disk_costs));
+}
+
 inline auto MatchPrefixForTest(CacheCoordinator& coordinator, std::span<const std::string> content_hashes) {
     return CacheCoordinatorTestAccess::MatchPrefix(coordinator, content_hashes);
 }

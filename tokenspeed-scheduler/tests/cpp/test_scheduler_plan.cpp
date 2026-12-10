@@ -91,6 +91,7 @@ protected:
         cfg.max_scheduled_tokens = 16384;
         cfg.prefix_cache_evict_policy = "gds";
         cfg.prefix_cache_gds_prefill_cost = std::array<double, 2>{0.25, 0};
+        cfg.prefix_cache_gds_host_cost_divisor = cfg.HasHostCache() ? std::optional<double>{1024} : std::nullopt;
         return cfg;
     }
 };

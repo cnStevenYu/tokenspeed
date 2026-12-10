@@ -21,6 +21,9 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
+#include <thread>
+#include <stdexcept>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -33,6 +36,7 @@
 
 #include "cache/coordinator/gds_planner.h"
 #include "cache/coordinator/gds_tiered.h"
+#include "cache/coordinator/gds_profile.h"
 #include "cache/coordinator/recovery_route.h"
 #include "core/profile_span.h"
 #include "fsm/forward_states.h"
@@ -141,7 +145,7 @@ protected:
     GdsEviction(bool write_back, bool stream)
         : cache{MakeCoordinator(Specs(), kPage, device, false, (write_back || stream) ? &host : nullptr, nullptr,
                                 nullptr, stream, write_back, 0)} {
-        cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+        cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     }
     void Publish(const Point& point) {
         std::vector<BlockTable> tables(2);
@@ -662,7 +666,7 @@ TEST(PersistentRecovery, DenseCheckpointsKeepSharedRangeMemoryBounded) {
     constexpr int points = 256;
     BlockPool device{points * 4, {1, 1}};
     auto cache = MakeCoordinator(Specs(), kPage, device, false, nullptr, nullptr, nullptr, false, false, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     for (int pages = 1; pages <= points; ++pages) PublishPoint(cache, Point{pages * kPage});
     const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
     const auto stats = index.GetStats();
@@ -796,7 +800,7 @@ TEST_P(SingleRoutePressure, ChangedDemandSelectsTheSharedHistoryOnlyWhenNecessar
     BlockPool device{32, {1, 1}}, host{32, {1, 1}};
     const bool write_back = GetParam();
     auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, write_back, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     const Point parent{16}, child{32};
     auto& store = CacheCoordinatorTestAccess::Store(cache);
     for (const auto* point : {&parent, &child}) {
@@ -839,7 +843,7 @@ TEST_P(SingleRoutePressure, EachPlanReadsCurrentPinsProtectionAndLocation) {
     BlockPool device{12, {1, 1}}, host{12, {1, 1}};
     const bool write_back = GetParam();
     auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, write_back, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     const Point point{16};
     PublishPoint(cache, point);
     auto& store = CacheCoordinatorTestAccess::Store(cache);
@@ -958,6 +962,132 @@ protected:
         EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0);
     }
 };
+
+class GdsProfileRecording final : public GdsProfileSink {
+public:
+    GdsProfileRecording() : previous_{SetGdsProfileSinkForThread(this)} {}
+    ~GdsProfileRecording() override { SetGdsProfileSinkForThread(previous_); }
+    void Publish(const GdsProfileReport& report) override { reports.push_back(report); }
+    std::vector<GdsProfileReport> reports;
+
+private:
+    GdsProfileSink* previous_;
+};
+
+const GdsProfileStageStats& ProfileStage(const GdsProfileReport& report, GdsProfileStage stage, int tier) {
+    return report.stages[static_cast<std::size_t>(stage) * 3 + static_cast<std::size_t>(tier + 1)];
+}
+
+TEST_F(GdsWriteBack, CpuProfilePreservesSelectionAndAccountsForNestedStages) {
+    const Point root{16}, child{32};
+    Publish(root);
+    Publish(child);
+    Fill();
+    auto baseline = Plan(1);
+    ASSERT_TRUE(baseline);
+    const auto victims = [](const PlannedEviction& plan) {
+        std::vector<std::tuple<std::uint32_t, std::int32_t, std::int32_t>> result;
+        for (const auto& set : plan.victims)
+            for (const auto& member : set.members)
+                result.emplace_back(member.group_id, member.location.lcm_block_id, member.location.slot_index);
+        std::ranges::sort(result);
+        return result;
+    };
+    GdsProfileRecording recording;
+    const auto before = cache.GdsStats().committed_plans;
+    auto profiled = Plan(1);
+    ASSERT_TRUE(profiled);
+    EXPECT_EQ(victims(*baseline), victims(*profiled));
+    EXPECT_EQ(cache.GdsStats().committed_plans, before);
+    ASSERT_EQ(recording.reports.size(), 1u);
+    const auto& report = recording.reports.front();
+    EXPECT_TRUE(report.success);
+    EXPECT_EQ(report.free_parents[0], device.NumEmptyLcmBlocks());
+    const auto& fit = ProfileStage(report, GdsProfileStage::FitDevice, 0);
+    EXPECT_EQ(fit.calls, 1u);
+    EXPECT_EQ(fit.successful_returns, 1u);
+    EXPECT_GT(fit.after.points, 0u);
+    EXPECT_GT(fit.after.removed[0], 0u);
+    const auto& attempt = ProfileStage(report, GdsProfileStage::Attempt, -1);
+    EXPECT_EQ(attempt.calls, 1u);
+    std::int64_t cpu = 0, wall = 0;
+    for (const auto& stage : report.stages) {
+        if (!stage.calls) continue;
+        ASSERT_TRUE(stage.cpu_available);
+        EXPECT_GE(stage.cpu_ns, stage.self_cpu_ns);
+        EXPECT_GE(stage.self_cpu_ns, 0);
+        EXPECT_GE(stage.self_wall_ns, 0);
+        cpu += stage.self_cpu_ns;
+        wall += stage.self_wall_ns;
+    }
+    EXPECT_GT(attempt.cpu_ns, 0);
+    EXPECT_EQ(cpu, attempt.cpu_ns);
+    EXPECT_EQ(wall, attempt.wall_ns);
+}
+
+TEST_F(GdsWriteBack, CpuProfileReportsFailedCapacityWithoutChangingTheCache) {
+    const Point point{16};
+    Publish(point);
+    Fill();
+    const auto free = device.NumEmptyLcmBlocks();
+    const auto watermark = cache.GdsWatermark();
+    GdsProfileRecording recording;
+    EXPECT_FALSE(Plan(1000));
+    ASSERT_EQ(recording.reports.size(), 1u);
+    const auto& report = recording.reports.front();
+    EXPECT_FALSE(report.success);
+    EXPECT_STREQ(report.path, "fit_device");
+    EXPECT_EQ(ProfileStage(report, GdsProfileStage::FitDevice, 0).failed_returns, 1u);
+    EXPECT_EQ(device.NumEmptyLcmBlocks(), free);
+    EXPECT_DOUBLE_EQ(cache.GdsWatermark(), watermark);
+    EXPECT_TRUE(Holds(point));
+}
+
+TEST(GdsCpuProfile, RecordsPackedParentOccupancyAndThreadCpuRatherThanSleepTime) {
+    auto specs = Specs();
+    specs[0].cache_blocks_per_lcm_block = 4;
+    specs[1].cache_blocks_per_lcm_block = 2;
+    BlockPool device{8, {4, 2}}, host{8, {4, 2}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
+    auto first = device.AcquireBlock(0), second = device.AcquireBlock(0), state = device.AcquireBlock(1);
+    auto host_copy = host.AcquireBlock(0);
+    std::array<BlockPlacementDemand, 2> demand{};
+    for (auto& group : demand) group.blocks_by_bucket = {0};
+    demand[0].any_bucket_blocks = 3;
+    GdsProfileRecording recording;
+    {
+        EXPECT_THROW(GdsPlanDiagnostics::Start(CacheCoordinatorTestAccess::Store(cache), demand, CacheTier::kDisk),
+                     std::invalid_argument);
+        auto diagnostics =
+            GdsPlanDiagnostics::Start(CacheCoordinatorTestAccess::Store(cache), demand, CacheTier::kDevice);
+        ASSERT_TRUE(diagnostics);
+        {
+            GdsProfileScope outer{diagnostics.get(), GdsProfileStage::Attempt, -1, nullptr, nullptr};
+            GdsProfileScope sleep{diagnostics.get(), GdsProfileStage::Fits, 0, nullptr, nullptr};
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        diagnostics->Outcome(true, "clock_test");
+    }
+    ASSERT_EQ(recording.reports.size(), 1u);
+    const auto& report = recording.reports.front();
+    ASSERT_EQ(report.layout.size(), 4u);
+    const auto& full = report.layout[0];
+    EXPECT_EQ(full.packing, 4);
+    EXPECT_EQ(full.bound_parents, 1);
+    EXPECT_EQ(full.partial_parents, 1);
+    EXPECT_EQ(full.occupied_slots, 2);
+    EXPECT_EQ(full.parent_occupancy.at(2), 1u);
+    EXPECT_EQ(full.free_slots_by_bucket, std::vector<std::int64_t>{2});
+    EXPECT_EQ(full.demand.any_bucket_blocks, 3);
+    EXPECT_EQ(report.free_parents[0], 6);
+    EXPECT_EQ(report.layout[1].parent_occupancy.at(1), 1u);
+    EXPECT_EQ(report.layout[2].occupied_slots, 1);
+    const auto& sleep = ProfileStage(report, GdsProfileStage::Fits, 0);
+    ASSERT_TRUE(sleep.cpu_available);
+    EXPECT_GE(sleep.wall_ns, 10000000);
+    EXPECT_LT(sleep.cpu_ns, sleep.wall_ns / 2);
+}
 
 TEST_F(GdsWriteBack, FreshLossChargesPublishedProductionOnlyAtCommit) {
     CompareHostLoss(16, 32, true, true);
@@ -1375,7 +1505,7 @@ TEST(PersistentRecovery, SlidingSinkAndPartialTailsMatchKeyBasedRoutes) {
                                            .block_granularity = grain});
             BlockPool device{128, {1, 1, 1}}, host{128, {1, 1, 1}};
             auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, true, 0);
-            cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+            cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
             for (int tokens : {15, 16, 19, 24, 27}) {
                 const Point point{tokens};
                 PublishPoint(cache, point);
@@ -1627,7 +1757,7 @@ TEST(GdsCapacityCompleteness, PinnedStateDoesNotReserveUnownedHistory) {
             BlockPool device{16, {1, 1}}, host{16, {1, 1}};
             auto cache =
                 MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, !write_back, write_back, 0);
-            if (gds) cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+            if (gds) cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
             const Point point{16};
             PublishPoint(cache, point);
             auto state = cache.GroupPrefixIndex(1).Find(device, CacheKey{.group_id = 1, .content_hash = point.Hash()});
@@ -1662,7 +1792,7 @@ TEST(GdsCapacityCompleteness, PinnedStateDoesNotReserveUnownedHistory) {
 TEST(GdsCapacityCompleteness, WriteThroughFallbackPreservesUnrelatedHeldBranch) {
     BlockPool device{32, {1, 1}}, host{32, {1, 1}};
     auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, true, false, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     const Point root{8}, child{16};
     Point other{12};
     other.tokens[0] = 100;
@@ -1787,7 +1917,7 @@ TEST(GdsCapacityCompleteness, EveryFeasibleLegacyAdmissionAlsoFitsGds) {
                     BlockPool device{64, {1, 1}}, host{16, {1, 1}};
                     auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, !write_back,
                                                  write_back, 0);
-                    if (gds) cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+                    if (gds) cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
                     std::array<Point, 3> points{Point{11}, Point{23}, Point{32}};
                     points[2].tokens.back() = 100;
                     points[2].Rehash();
@@ -1872,6 +2002,28 @@ protected:
     TierTransferManager transfers{cache};
 };
 
+TEST_F(GdsWriteThrough, CpuProfileRecordsHostDemandWithoutAllocatingOrRemovingDeviceBlocks) {
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    const std::array<std::uint32_t, 1> groups{0};
+    const std::array<std::int32_t, 1> buckets{0};
+    const std::array<std::size_t, 1> segments{1};
+    const auto free_device = device.NumEmptyLcmBlocks();
+    const auto free_host = host.NumEmptyLcmBlocks();
+    GdsProfileRecording recording;
+    auto result = PlanTieredHostAllocation(store, groups, buckets, segments, false, false);
+    ASSERT_EQ(result.accepted.size(), 1u);
+    EXPECT_TRUE(result.accepted[0]);
+    ASSERT_EQ(recording.reports.size(), 1u);
+    const auto& report = recording.reports.front();
+    EXPECT_EQ(report.demand_tier, CacheTier::kHost);
+    EXPECT_TRUE(report.success);
+    EXPECT_STREQ(report.path, "host_free");
+    EXPECT_EQ(report.layout[0].demand.blocks_by_bucket.size(), 0u);
+    EXPECT_EQ(report.layout[2].demand.blocks_by_bucket, std::vector<std::int64_t>{1});
+    EXPECT_EQ(device.NumEmptyLcmBlocks(), free_device);
+    EXPECT_EQ(host.NumEmptyLcmBlocks(), free_host);
+}
+
 TEST_F(GdsWriteThrough, OptionalHostStoresAdvanceInBoundedAckedBatches) {
     Point point{24};
     Publish(point);
@@ -1920,7 +2072,7 @@ TEST(GdsHostPlacement, RejectionsDoNotHideOtherBucketsOrCapacityInTheNextPlan) {
         specs[0].shard_count = 2;
         BlockPool device{16, {2, 1}}, host{8, {2, 1}};
         auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, false, 0);
-        cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+        cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
         // Only one KV slot in bucket 1 is free. Neither bucket 0 nor State
         // can use it, and all occupied slots have live owners.
         auto kv_pin = host.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{0});
@@ -1984,7 +2136,7 @@ TEST(GdsHostPlacement, SuccessfulSegmentsAndRollbackPreserveDeviceHeldMixedTierS
             specs.push_back(specs.back());
             BlockPool device{64, {1, 1, 1}}, host{7, {1, 1, 1}};
             auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, false, 0);
-            cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+            cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
             const Point old{16};
             Point other{20};
             other.tokens[0] = 100;
@@ -2068,7 +2220,7 @@ TEST(GdsHostPlacement, OptionalRowsRespectPackedParentsAndBucketsAfterRollback) 
     specs[0].shard_count = 2;
     BlockPool device{16, {2, 1}}, host{2, {2, 1}};
     auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, false, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     const Point point{16};
     PublishPoint(cache, point);
     const CacheKey state{.group_id = 1, .content_hash = point.Hash()};
@@ -2305,11 +2457,11 @@ TEST(CheckpointMaterialization, TailResumeAndExtraOutputFailureKeepTheSameTarget
 
 class GdsSafeDeviceCopies : public testing::TestWithParam<std::tuple<bool, bool, bool>> {};
 
-TEST_P(GdsSafeDeviceCopies, ReclaimsExistingRouteBeforeMigrationOrLogicalLoss) {
+TEST_P(GdsSafeDeviceCopies, SelectsTheCheaperBackedBatchWithoutLogicalLoss) {
     const auto [write_back, full_host, fresh] = GetParam();
     BlockPool device{64, {1, 1}}, host{64, {1, 1}};
     auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, write_back, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     Point a{32}, b{16};
     b.tokens[0] = 100;
     b.Rehash();
@@ -2359,11 +2511,12 @@ TEST_P(GdsSafeDeviceCopies, ReclaimsExistingRouteBeforeMigrationOrLogicalLoss) {
     EXPECT_TRUE(result.host_removals.empty());
     EXPECT_TRUE(result.fresh_rejections.empty());
     ASSERT_EQ(result.device_removals.size(), 1u);
-    EXPECT_EQ(result.device_removals[0].key, a_history);
+    // The shorter point has the cheaper per-key Host recovery share.
+    EXPECT_EQ(result.device_removals[0].key, b_state);
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
     EXPECT_EQ(cache.Prober().ProbePrefix(a.hashes).host.num_common_tokens, 32);
     EXPECT_EQ(cache.Prober().ProbePrefix(b.hashes).host.num_common_tokens, 16);
-    EXPECT_TRUE(store.Groups()[1].Index().Contains(device, b_state));
+    EXPECT_FALSE(store.Groups()[1].Index().Contains(device, b_state));
     EXPECT_TRUE(store.Groups()[1].Index().Contains(host, b_state));
     EXPECT_GE(device.NumEmptyLcmBlocks(), 1);
     EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0);
@@ -2531,7 +2684,7 @@ TEST(PersistentRecovery, SafeDeviceRemovalMatchesIndependentTrialOverlay) {
                                    .block_granularity = 2});
     BlockPool device{256, {1, 1, 1}}, host{256, {1, 1, 1}};
     auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, true, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     std::array<Point, 5> points{Point{16}, Point{19}, Point{32}, Point{27}, Point{19}};
     points.back().tokens[9] = 100;
     points.back().Rehash();
@@ -3117,7 +3270,7 @@ TEST_F(GdsWriteBack, BatchMigrationKeepsReadableHostInputsAndWaitsForAnEarlierWr
 TEST(GdsCopyOnlyPressure, ExistingMirrorsPrecedeLogicalLossWithDisk) {
     BlockPool device{64, {1, 1}}, host{64, {1, 1}}, disk{16, {1, 1}};
     auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, &disk, nullptr, false, true, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}, {0.01, 0.01}));
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {0.01, 0.01}));
     Point a{8}, b{32};
     b.tokens[0] = 100;
     b.Rehash();
@@ -3154,7 +3307,7 @@ TEST(GdsCopyOnlyPressure, ExistingMirrorsPrecedeLogicalLossWithDisk) {
 TEST(GdsCopyOnlyPressure, ADeferredPeerReleaseStaysOutsideTheOfferedCensus) {
     BlockPool device{64, {1, 1}}, host{64, {1, 1}};
     auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, true, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     const Point point{8};
     PublishPoint(cache, point);
     const CacheKey key{.group_id = 0, .content_hash = ContentHash{point.hashes.front()}};
@@ -3193,7 +3346,7 @@ TEST(GdsCopyOnlyPressure, ADeferredPeerReleaseStaysOutsideTheOfferedCensus) {
 TEST(GdsCopyOnlyPressure, PartialMirrorsRemainSelectedBeforeMigration) {
     BlockPool device{64, {1, 1}}, host{64, {1, 1}};
     auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, true, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     Point a{8}, b{32};
     b.tokens[0] = 100;
     b.Rehash();
@@ -3226,7 +3379,7 @@ TEST(GdsCopyOnlyPressure, PartialMirrorsRemainSelectedBeforeMigration) {
 TEST(PersistentRecovery, DeviceSessionsRetireWhenTheirLastDeviceCopyLeaves) {
     BlockPool device{64, {1, 1}}, host{64, {1, 1}};
     auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, false, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     const Point point{8};
     PublishPoint(cache, point);
     std::vector<CacheKey> keys;
@@ -3269,5 +3422,231 @@ TEST(PersistentRecovery, DeviceSessionsRetireWhenTheirLastDeviceCopyLeaves) {
         }
         previous.push_back(session);
     }
+}
+TEST(GdsFixedBatch, ReclaimBatchesDoNotOfferAlreadyRemovedComponentsAgain) {
+    BlockPool device{64, {1, 1}}, host{16, {1, 1}};
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1, 0}, 1024, {}));
+    const Point a{8};
+    Point b{8};
+    b.tokens[0] = 100;
+    b.Rehash();
+    PublishPoint(cache, a);
+    PublishPoint(cache, b);
+    const CacheKey a_key{.group_id = 0, .content_hash = ContentHash{a.hashes.back()}};
+    const CacheKey b_key{.group_id = 0, .content_hash = ContentHash{b.hashes.back()}};
+    for (const auto& key : {a_key, b_key}) {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, key, std::nullopt);
+    }
+    std::vector<CacheBlockRef> pins;
+    while (device.NumEmptyLcmBlocks()) pins.push_back(device.AcquireBlock(0));
+    std::pmr::monotonic_buffer_resource arena;
+    AdmissionCandidateConstraints constraints{&arena};
+    const auto location = cache.Store().LocationOf(device, 0, a_key);
+    const auto metadata = cache.Store().Groups()[0].Index().EvictionMetadataFor(device, a_key);
+    ASSERT_TRUE(location);
+    ASSERT_TRUE(metadata);
+    constraints.request_reclaim_locations.insert(*location);
+    constraints.request_reclaim_candidates.push_back({.last_access_epoch = metadata->last_access_epoch,
+                                                      .location = *location,
+                                                      .group_id = 0,
+                                                      .demoted = metadata->demoted});
+    std::array<BlockPlacementDemand, 2> demand{};
+    for (auto& group : demand) group.blocks_by_bucket = {0};
+    demand[0].any_bucket_blocks = 2;
+    auto plan = PlanTieredDeviceEviction(cache.Store(), constraints, demand, &arena);
+    ASSERT_TRUE(plan);
+    const auto& result = *plan->gds->tiered;
+    ASSERT_EQ(result.device_removals.size(), 2u);
+    EXPECT_TRUE(std::ranges::any_of(
+        result.device_removals, [&](const auto& removed) { return removed.key == a_key && removed.request_reclaim; }));
+    EXPECT_TRUE(std::ranges::any_of(result.device_removals, [&](const auto& removed) { return removed.key == b_key; }));
+    EXPECT_TRUE(result.losses.empty());
+    EXPECT_TRUE(result.host_copies.empty());
+    EXPECT_DOUBLE_EQ(result.stats.watermark, 0);
+    EXPECT_DOUBLE_EQ(result.stats.host_watermark, 0);
+}
+
+TEST(GdsFixedBatch, UnownedCopiesEnterTheSameOrderWithZeroRetentionCost) {
+    BlockPool device{64, {1, 1}}, host{16, {1, 1}};
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1, 0}, 1024, {}));
+    const Point point{16};
+    PublishPoint(cache, point);
+    Point orphan{4};
+    orphan.tokens[0] = 100;
+    orphan.Rehash();
+    {
+        std::vector<BlockTable> tables(2);
+        auto admission = AdmitForTest(cache, tables, 4);
+        ASSERT_TRUE(admission);
+        CacheFullBlocksForTest(cache, tables, orphan.hashes);
+        cache.Free(tables);
+    }
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{orphan.hashes.back()}};
+    std::vector<CacheBlockRef> device_pins, host_pins;
+    while (device.NumEmptyLcmBlocks()) device_pins.push_back(device.AcquireBlock(0));
+    while (host.NumEmptyLcmBlocks()) host_pins.push_back(host.AcquireBlock(0));
+    std::pmr::monotonic_buffer_resource arena;
+    AdmissionCandidateConstraints constraints{&arena};
+    std::array<BlockPlacementDemand, 2> demand{};
+    for (auto& group : demand) group.blocks_by_bucket = {0};
+    demand[0].any_bucket_blocks = 1;
+    auto plan = PlanTieredDeviceEviction(cache.Store(), constraints, demand, &arena);
+    ASSERT_TRUE(plan);
+    const auto& result = *plan->gds->tiered;
+    ASSERT_EQ(result.device_removals.size(), 1u);
+    EXPECT_EQ(result.device_removals.front().key, key);
+    EXPECT_TRUE(result.losses.empty());
+    EXPECT_TRUE(result.host_copies.empty());
+    EXPECT_DOUBLE_EQ(result.stats.watermark, 0);
+    EXPECT_DOUBLE_EQ(result.stats.host_watermark, 0);
+}
+
+TEST(GdsSourceCost, MixedSourcesAreSummedAndProjectionDoesNotMutateTheView) {
+    BlockPool device{64, {1, 1}}, host{64, {1, 1}}, disk{64, {1, 1}};
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    // 24 tokens / 7 required keys / divisor = 0.1 per Host key.
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1, 0}, 240.0 / 7, {0.4, 0.3}));
+    const Point point{24};
+    PublishPoint(cache, point);
+    const auto key = [&](std::size_t page) {
+        return CacheKey{.group_id = 0, .content_hash = ContentHash{point.hashes[page]}};
+    };
+    const CacheKey state{.group_id = 1, .content_hash = point.Hash()};
+    for (const auto& backed : {key(1), key(3)}) {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, backed, std::nullopt);
+    }
+    for (const auto& backed : {key(2), key(3), state}) {
+        auto block = disk.AcquireBlock(backed.group_id);
+        cache.Disk().CacheDiskBlock(block, backed, {});
+    }
+    RecoveryIndex::View view{cache.Store().RecoveryDependencies()};
+    const auto before = view.At(point.Hash());
+    EXPECT_TRUE(before.device_ready);
+    EXPECT_TRUE(before.host_paths.empty());
+    EXPECT_DOUBLE_EQ(before.load_read_cost, 0);
+    std::vector<RecoveryIndex::View::Change> removed{{key(1), CacheTier::kDevice, false},
+                                                     {key(2), CacheTier::kDevice, false},
+                                                     {key(3), CacheTier::kDevice, false},
+                                                     {state, CacheTier::kDevice, false},
+                                                     {key(3), CacheTier::kDevice, false}};
+    const auto cost = view.LoadCost(point.Hash(), removed);
+    ASSERT_TRUE(cost);
+    EXPECT_NEAR(*cost, 0.9, 1e-12);
+    EXPECT_EQ(view.At(point.Hash()), before);
+    {
+        RecoveryIndex::View::Transaction trial{view};
+        view.Apply(removed);
+        EXPECT_TRUE(view.At(point.Hash()).Available());
+        EXPECT_NEAR(view.At(point.Hash()).load_read_cost, 0.9, 1e-12);
+    }
+    EXPECT_EQ(view.At(point.Hash()), before);
+    removed.push_back({key(5), CacheTier::kDevice, false});
+    EXPECT_FALSE(view.LoadCost(point.Hash(), removed));
+    EXPECT_EQ(view.At(point.Hash()), before);
+}
+
+TEST(GdsSourceCost, FullHostReadCostIsPointRecomputationDividedByTheCoefficient) {
+    BlockPool device{64, {1, 1}}, host{64, {1, 1}};
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    const PrefillCost recompute{1, 0.5};
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds(recompute, 1024, {}));
+    const Point point{24};
+    PublishPoint(cache, point);
+    std::vector<RecoveryIndex::View::Change> removed;
+    const auto mirror = [&](const CacheKey& key) {
+        auto block = host.AcquireBlock(key.group_id);
+        cache.Host().CacheHostBlock(block, key, std::nullopt);
+        removed.push_back({key, CacheTier::kDevice, false});
+    };
+    for (const auto& hash : point.hashes) mirror({.group_id = 0, .content_hash = ContentHash{hash}});
+    mirror({.group_id = 1, .content_hash = point.Hash()});
+    RecoveryIndex::View view{cache.Store().RecoveryDependencies()};
+    const auto full = view.LoadCost(point.Hash(), removed);
+    ASSERT_TRUE(full);
+    EXPECT_NEAR(*full, recompute.Between(0, 24) / 1024, 1e-12);
+    removed.resize(1);
+    const auto one = view.LoadCost(point.Hash(), removed);
+    ASSERT_TRUE(one);
+    EXPECT_NEAR(*one, *full / 7, 1e-12);
+    EXPECT_TRUE(view.At(point.Hash()).device_ready);
+}
+
+TEST_F(GdsWriteBack, SourceCostCountsOnlyReservedPendingHostCopies) {
+    const Point point{8};
+    Publish(point);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    auto& store = cache.Store();
+    auto* node = store.Boundaries().Find(key.content_hash);
+    ASSERT_NE(node, nullptr);
+    const std::array removed{RecoveryIndex::View::Change{key, CacheTier::kDevice, false}};
+    {
+        CacheEvictor::PendingHostStore optional{cache.Evictor(), *node, key, false, false};
+        RecoveryIndex::View view{store.RecoveryDependencies()};
+        EXPECT_FALSE(view.HasLowerCopy(key));
+        EXPECT_FALSE(view.LoadCost(point.Hash(), removed));
+    }
+    {
+        CacheEvictor::PendingHostStore reserved{cache.Evictor(), *node, key, false, true};
+        RecoveryIndex::View view{store.RecoveryDependencies()};
+        EXPECT_TRUE(view.HasLowerCopy(key));
+        EXPECT_TRUE(view.LoadCost(point.Hash(), removed));
+    }
+    RecoveryIndex::View view{store.RecoveryDependencies()};
+    EXPECT_FALSE(view.HasLowerCopy(key));
+}
+
+TEST(GdsFixedBatch, PricesTheCompleteReferenceBatchRatherThanItsFitsPrefix) {
+    BlockPool device{64, {1, 1}}, host{64, {1, 1}}, disk{64, {1, 1}};
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    // For a: Host key cost = 12 / 4 / 30 = 0.1.
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1, 0}, 30, {0.9, 0.4}));
+    const Point a{12};
+    Point b{8};
+    b.tokens[0] = 100;
+    b.Rehash();
+    PublishPoint(cache, a);
+    PublishPoint(cache, b);
+    const CacheKey host_key{.group_id = 0, .content_hash = ContentHash{a.hashes.back()}};
+    const CacheKey disk_key{.group_id = 0, .content_hash = ContentHash{a.hashes.front()}};
+    const CacheKey state_key{.group_id = 1, .content_hash = b.Hash()};
+    {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, host_key, std::nullopt);
+    }
+    for (const auto& key : {disk_key, state_key}) {
+        auto block = disk.AcquireBlock(key.group_id);
+        cache.Disk().CacheDiskBlock(block, key, {});
+    }
+    std::pmr::monotonic_buffer_resource arena;
+    AdmissionCandidateConstraints constraints{&arena};
+    for (const auto& group : cache.Store().Groups())
+        group.Index().ForEachEntry(device, [&](const CacheKey& key, const auto& entry) {
+            if (key != host_key && key != disk_key && key != state_key)
+                constraints.protected_locations.insert(entry.location);
+        });
+    std::vector<CacheBlockRef> pins;
+    while (device.NumEmptyLcmBlocks()) pins.push_back(device.AcquireBlock(0));
+    std::array<BlockPlacementDemand, 2> demand{};
+    for (auto& group : demand) group.blocks_by_bucket = {0};
+    demand[0].any_bucket_blocks = 1;
+    GdsProfileRecording recording;
+    auto plan = PlanTieredDeviceEviction(cache.Store(), constraints, demand, &arena);
+    ASSERT_TRUE(plan);
+    const auto& result = *plan->gds->tiered;
+    // a's reference score is (0.1+0.9)/2 = 0.5; b's is 0.4.
+    // Pricing only a's deepest Host prefix would incorrectly give it 0.1.
+    ASSERT_EQ(result.device_removals.size(), 1u);
+    EXPECT_EQ(result.device_removals.front().key, state_key);
+    EXPECT_TRUE(result.losses.empty());
+    EXPECT_TRUE(result.host_copies.empty());
+    EXPECT_DOUBLE_EQ(result.stats.watermark, 0);
+    EXPECT_DOUBLE_EQ(result.stats.host_watermark, 0);
+    ASSERT_EQ(recording.reports.size(), 1u);
+    EXPECT_EQ(ProfileStage(recording.reports.front(), GdsProfileStage::GatherHostCandidates, 1).calls, 0u);
+    EXPECT_GT(ProfileStage(recording.reports.front(), GdsProfileStage::BuildDeviceBatches, 0).calls, 0u);
 }
 }  // namespace tokenspeed::test

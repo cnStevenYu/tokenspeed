@@ -315,7 +315,10 @@ struct ClosedLoop {
         SchedulerConfig cfg{};
         cfg.role = role;
         cfg.prefix_cache_evict_policy = knobs.eviction_policy;
-        if (knobs.eviction_policy == "gds") cfg.prefix_cache_gds_prefill_cost = std::array{1.0, 0.5};
+        if (knobs.eviction_policy == "gds") {
+            cfg.prefix_cache_gds_prefill_cost = std::array{1.0, 0.5};
+            cfg.prefix_cache_gds_host_cost_divisor = 1024;
+        }
         if (role == Role::kP) {
             cfg.decode_allocation_policy = deferred ? SchedulerConfig::DecodeAllocationPolicy::kDeferred
                                                     : SchedulerConfig::DecodeAllocationPolicy::kEarly;

@@ -192,6 +192,11 @@ public:
         VisitExclusive(0, range, owner, visit);
     }
 
+    template <typename Visit>
+    void Unowned(RecoveryInterval range, Visit visit) {
+        if (!nodes_.empty()) VisitUnowned(0, range, visit);
+    }
+
     Run& At(std::size_t pos) {
         auto i = std::size_t{0};
         while (nodes_[i].left) {
@@ -239,6 +244,19 @@ private:
         Apply(node.left, node.run.users, node.run.owners);
         Apply(node.right, node.run.users, node.run.owners);
         node.run = {};
+    }
+
+    template <typename Visit>
+    void VisitUnowned(std::size_t i, RecoveryInterval range, Visit& visit) {
+        const auto& node = nodes_[i];
+        if (node.minimum > 0 || range.past_end <= node.first || node.end <= range.first) return;
+        if (!node.left) {
+            if (node.run.users == 0) visit(std::max(range.first, node.first), std::min(range.past_end, node.end));
+            return;
+        }
+        Push(i);
+        VisitUnowned(node.left, range, visit);
+        VisitUnowned(node.right, range, visit);
     }
 
     template <typename Visit>

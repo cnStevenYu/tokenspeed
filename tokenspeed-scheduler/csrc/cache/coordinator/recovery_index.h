@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -76,6 +77,9 @@ public:
         bool pending{false};
         bool disk_recoverable{false};
         double disk_read_cost{0};
+        double host_read_cost{0};
+        // Cheapest complete Device/Host/promise/Disk source mixture; not mirror coverage.
+        double load_read_cost{std::numeric_limits<double>::infinity()};
         std::vector<Path> device_paths;
         std::vector<Path> host_paths;
         std::vector<Path> disk_paths;
@@ -143,6 +147,11 @@ public:
         const Entry& At(const ContentHash& hash) const;
         Entry Resolve(const ContentHash& hash, bool allow_device_copy) const;
         bool Present(const CacheKey& key, CacheTier tier) const;
+        // A valid lower copy, including a reserved Host promise. Never mutates the view.
+        bool HasLowerCopy(const CacheKey& key) const;
+        // Read-only counterfactual: all projected entries must remove a source.
+        // An empty result means a required input has no legal source.
+        std::optional<double> LoadCost(const ContentHash& hash, std::span<const Change> removals) const;
 
         // Nested trials journal only changed counts and routes. Commit keeps
         // the trial; otherwise destruction restores its exact entry state.

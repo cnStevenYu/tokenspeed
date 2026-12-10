@@ -73,6 +73,7 @@ def _scheduler(*, with_state: bool = False) -> ts.Scheduler:
             prefix_cache_evict_policy="lru",
             prefix_cache_gds_prefill_cost=None,
             prefix_cache_gds_disk_block_costs=(),
+            prefix_cache_gds_host_cost_divisor=None,
             evict_host_tail_checkpoints_first=False,
             num_device_pages=64 + 1,
             max_scheduled_tokens=256,

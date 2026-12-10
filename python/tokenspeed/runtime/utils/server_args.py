@@ -602,6 +602,7 @@ class ServerArgs:
     prefix_cache_evict_policy: str = "lru"
     prefix_cache_gds_prefill_cost: list[float] | None = None
     prefix_cache_gds_disk_read_cost: list[float] | None = None
+    prefix_cache_gds_host_cost_divisor: float | None = None
     # Checkpoints within this many later requests of the newest on their
     # branch rank as it does. None is the scheduler's default, 0.
     checkpoint_retention_leaf_distance: int | None = None
@@ -1144,6 +1145,14 @@ class ServerArgs:
             )
         cost = self.prefix_cache_gds_prefill_cost
         disk_cost = self.prefix_cache_gds_disk_read_cost
+        host_divisor = self.prefix_cache_gds_host_cost_divisor
+        if host_divisor is not None:
+            if self.prefix_cache_evict_policy != "gds":
+                raise ValueError(
+                    "prefix-cache-gds-host-cost-divisor requires gds with a Host tier"
+                )
+            if not math.isfinite(host_divisor) or host_divisor <= 0:
+                raise ValueError("GDS Host cost divisor must be finite and positive")
         if disk_cost is not None:
             if self.prefix_cache_evict_policy != "gds" or self.disk_tier_paths is None:
                 raise ValueError(
@@ -1178,6 +1187,22 @@ class ServerArgs:
         if not math.isfinite(d) or d <= 0 or not math.isfinite(e) or e < 0:
             raise ValueError("GDS prefill cost requires finite D > 0 and E >= 0")
 
+    def validate_gds_host_cost_model(self) -> None:
+        # Host presence is known after resolve_cache, including KV offload options.
+        if self.prefix_cache_evict_policy != "gds":
+            return
+        if self.has_host_tier and self.prefix_cache_gds_host_cost_divisor is None:
+            raise ValueError(
+                "GDS with Host requires explicit --prefix-cache-gds-host-cost-divisor"
+            )
+        if (
+            not self.has_host_tier
+            and self.prefix_cache_gds_host_cost_divisor is not None
+        ):
+            raise ValueError(
+                "prefix-cache-gds-host-cost-divisor requires gds with a Host tier"
+            )
+
     def __post_init__(self):
         self.validate_prefix_cache_eviction()
         self.validate_decode_extra_slots()
@@ -1190,6 +1215,7 @@ class ServerArgs:
         self.resolve_memory_and_scheduling()
         self.resolve_kernel_backends()
         self.resolve_cache()
+        self.validate_gds_host_cost_model()
         self.resolve_speculative_decoding()
         if self.enable_memory_saver and self.device == "npu":
             from tokenspeed.runtime.utils.ascend_memory_saver_state import (
@@ -4600,6 +4626,13 @@ class ServerArgs:
             default=None,
             help="Required with GDS and Disk: read cost A per block plus B per aligned byte, "
             "in prefill-cost units; finite A>=0, B>0.",
+        )
+        parser.add_argument(
+            "--prefix-cache-gds-host-cost-divisor",
+            type=float,
+            default=None,
+            help="Required with GDS and Host: divide point recomputation cost by this "
+            "finite positive coefficient, sharing it over the point's required keys.",
         )
         parser.add_argument(
             "--checkpoint-retention-requests",

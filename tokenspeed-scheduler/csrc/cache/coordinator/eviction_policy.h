@@ -107,9 +107,12 @@ struct PrefixCacheEvictionConfig {
     enum class Policy { kLru, kGds };
     Policy policy;
     std::optional<PrefillCost> prefill_cost;
-    // Per physical Host/Disk block, in the same units as prefill_cost.
+    // Per group Disk block, in the same units as prefill_cost.
     // Empty means there is no Disk read-cost model.
     std::vector<double> disk_block_costs;
+    // Host recovery is the point's recomputation cost divided by this coefficient.
+    // Absent means there is no Host cost model.
+    std::optional<double> host_cost_divisor;
     bool evict_host_tail_checkpoints_first{false};
 
     void Validate() const {
@@ -121,9 +124,11 @@ struct PrefixCacheEvictionConfig {
             for (double cost : disk_block_costs)
                 if (!std::isfinite(cost) || cost <= 0)
                     throw std::invalid_argument("GDS Disk block costs must be finite and positive");
+            if (host_cost_divisor && (!std::isfinite(*host_cost_divisor) || *host_cost_divisor <= 0))
+                throw std::invalid_argument("GDS Host cost divisor must be finite and positive");
             return;
         }
-        if (policy == Policy::kLru && !prefill_cost && disk_block_costs.empty()) return;
+        if (policy == Policy::kLru && !prefill_cost && disk_block_costs.empty() && !host_cost_divisor) return;
         throw std::invalid_argument("eviction policy and explicit GDS cost must agree");
     }
     static PrefixCacheEvictionConfig Lru() { return {Policy::kLru, std::nullopt}; }
@@ -131,8 +136,9 @@ struct PrefixCacheEvictionConfig {
         cost.Validate();
         return {Policy::kGds, cost};
     }
-    static PrefixCacheEvictionConfig Gds(PrefillCost cost, std::vector<double> disk_costs) {
-        PrefixCacheEvictionConfig result{Policy::kGds, cost, std::move(disk_costs)};
+    static PrefixCacheEvictionConfig Gds(PrefillCost cost, std::optional<double> host_divisor,
+                                         std::vector<double> disk_costs) {
+        PrefixCacheEvictionConfig result{Policy::kGds, cost, std::move(disk_costs), host_divisor};
         result.Validate();
         return result;
     }

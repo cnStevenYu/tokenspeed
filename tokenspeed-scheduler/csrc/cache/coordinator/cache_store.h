@@ -106,6 +106,9 @@ public:
         if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
             (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
             throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");
+        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
+            ((host_pool_ != nullptr) != config.host_cost_divisor.has_value()))
+            throw std::invalid_argument("GDS requires an explicit Host cost divisor exactly when Host is enabled");
         _assert(config.policy != PrefixCacheEvictionConfig::Policy::kGds || NumStateGroups() > 0,
                 "GDS requires at least one State cache group");
         eviction_config_ = std::move(config);

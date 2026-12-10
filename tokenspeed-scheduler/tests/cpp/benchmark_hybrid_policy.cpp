@@ -206,7 +206,7 @@ int main(int argc, char** argv) {
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0}};
     auto cache =
         MakeCoordinator(specs, page, device, false, has_host ? &host : nullptr, nullptr, nullptr, false, write_back, 0);
-    if (policy == "gds") cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    if (policy == "gds") cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     const auto& store = CacheCoordinatorTestAccess::Store(cache);
     std::vector<std::vector<std::string>> histories(static_cast<std::size_t>(branches));
     for (int branch = 0; branch < branches; ++branch) {

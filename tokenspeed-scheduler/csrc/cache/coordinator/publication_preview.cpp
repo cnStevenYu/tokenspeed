@@ -144,7 +144,17 @@ PublicationPreview::PublicationPreview(const CacheStore& store, std::span<const 
     for (const auto& point : points_) {
         if (routes_.contains(point.hash)) continue;
         const auto saved_protected = protected_.size();
+        std::int64_t required_blocks = 0;
+        VisitRecoveryWindows(store_, point.tokens, true, [&](auto, auto window, auto, bool) {
+            required_blocks += static_cast<std::int64_t>(window.past_end) - window.first;
+            return true;
+        });
+        const double host_read_cost = store_.UsesGds() && store_.HostPool() && required_blocks > 0
+                                          ? store_.EvictionConfig().prefill_cost->Between(0, point.tokens) /
+                                                *store_.EvictionConfig().host_cost_divisor / required_blocks
+                                          : 0;
         RecoveryIndex::Entry entry{.ready = true, .device_ready = true};
+        if (store_.UsesGds()) entry.load_read_cost = 0;
         const bool complete = VisitRecoveryWindows(store, point.tokens, true, [&](auto group, auto window, auto, bool) {
             const auto& index = store.Groups()[group].Index();
             std::optional<CacheTier> previous_tier;
@@ -161,6 +171,13 @@ PublicationPreview::PublicationPreview(const CacheStore& store, std::span<const 
                     if (!location) return false;
                     protected_.emplace_back(tier, *location);
                     if (tier == CacheTier::kHost) entry.device_ready = false;
+                }
+                if (tier == CacheTier::kHost && store_.UsesGds()) {
+                    const auto host_cost = host_read_cost;
+                    entry.host_read_cost += host_cost;
+                    const bool disk = store_.DiskPool() && index.Contains(*store_.DiskPool(), key);
+                    entry.load_read_cost +=
+                        disk ? std::min(host_cost, store_.EvictionConfig().disk_block_costs.at(group)) : host_cost;
                 }
                 auto& paths = tier == CacheTier::kDevice ? entry.device_paths : entry.host_paths;
                 if (previous_tier == tier)

@@ -128,6 +128,7 @@ def make_config(
     evict_host_tail_checkpoints_first: bool,
     prefix_cache_gds_prefill_cost: Sequence[float] | None,
     prefix_cache_gds_disk_block_costs: Sequence[float],
+    prefix_cache_gds_host_cost_divisor: float | None,
     max_resident_requests: int,
     num_snapshot_pages: int,
     host_group_packing: Sequence[int],
@@ -376,6 +377,8 @@ def make_config(
         cfg.prefix_cache_gds_prefill_cost = prefix_cache_gds_prefill_cost
     if prefix_cache_gds_disk_block_costs:
         cfg.prefix_cache_gds_disk_block_costs = list(prefix_cache_gds_disk_block_costs)
+    if prefix_cache_gds_host_cost_divisor is not None:
+        cfg.prefix_cache_gds_host_cost_divisor = prefix_cache_gds_host_cost_divisor
     if checkpoint_retention_requests is not None:
         # Set only when given, as above: an older scheduler wheel keeps its
         # plain LRU by default and refuses an explicit value.

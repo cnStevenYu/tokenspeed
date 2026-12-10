@@ -2197,7 +2197,7 @@ DiskConfig GdsDiskLimits() {
 
 void ConfigureDiskGds(DiskTierCache& cache) {
     cache.coordinator.ConfigureEviction(
-        PrefixCacheEvictionConfig::Gds(PrefillCost{1, 0}, std::vector<double>(cache.coordinator.NumGroups(), 0.01)));
+        GdsForTest(cache.coordinator, PrefillCost{1, 0}, std::vector<double>(cache.coordinator.NumGroups(), 0.01)));
 }
 
 TEST(DiskTierTest, BoundaryEventsAgreeWithAMixedDeviceHostDeviceRoute) {
@@ -3054,7 +3054,7 @@ TEST(DiskGdsTest, StorageClearPreparationDiscountsCleaningDependencies) {
 TEST(DiskGdsTest, CleaningVisitorStopsBeforeLaterCandidateExpansion) {
     DiskTierCache cache(FullAndState(), 32, GdsDiskLimits());
     // A merged HLD interval must not price KV blocks as the much larger State block.
-    cache.coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Gds(PrefillCost{1, 0}, {0.01, 10}));
+    cache.coordinator.ConfigureEviction(GdsForTest(cache.coordinator, PrefillCost{1, 0}, {0.01, 10}));
     cache.OnHostOnly(Prompt(4, 1));
     cache.OnHostOnly(Prompt(4, 2));
     std::vector<ContentHash> candidates;
@@ -3073,7 +3073,7 @@ TEST(DiskGdsTest, CleaningVisitorStopsBeforeLaterCandidateExpansion) {
 
 TEST(DiskGdsTest, AnOlderMemoryAncestorCanBeCheaperThanTheNearestDiskAncestor) {
     DiskTierCache cache(FullAndState(), 32, GdsDiskLimits());
-    cache.coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Gds(PrefillCost{1, 0}, {0.01, 10}));
+    cache.coordinator.ConfigureEviction(GdsForTest(cache.coordinator, PrefillCost{1, 0}, {0.01, 10}));
     cache.OnHostOnly(Prompt(1, 1));
     const auto middle = cache.OnHostOnly(Prompt(2, 1));
     const Prompt deep(4, 1);
@@ -3088,9 +3088,9 @@ TEST(DiskGdsTest, AnOlderMemoryAncestorCanBeCheaperThanTheNearestDiskAncestor) {
     const auto found =
         std::ranges::find_if(candidates, [&](const auto& c) { return c.hash == ContentHash{deep.hashes.back()}; });
     ASSERT_NE(found, candidates.end());
-    // Resume at 4 costs 12; resume at 8 costs 10 + 8. The deep point
+    // The older Host ancestor costs 4/1024 + 12 to resume; the Disk ancestor costs over 18. The deep point
     // exclusively retains two KV slots and its State slot.
-    EXPECT_DOUBLE_EQ(found->score, 12.0 / 3);
+    EXPECT_DOUBLE_EQ(found->score, 12.0 * (1 - 1.0 / 1024) / 3);
 }
 
 TEST(DiskGdsTest, ALateFailedReadDoesNotInvalidateANewCopyOfTheSameKey) {

@@ -382,7 +382,13 @@ def test_dp_local_cuda_graph_cli_reaches_runtime_and_resets():
 def test_prefix_cache_eviction_keeps_explicit_cost(policy):
     flags = ["--model", "x", "--prefix-cache-evict-policy", policy]
     if policy == "gds":
-        flags += ["--prefix-cache-gds-prefill-cost", "0.25", "0.5"]
+        flags += [
+            "--prefix-cache-gds-prefill-cost",
+            "0.25",
+            "0.5",
+            "--prefix-cache-gds-host-cost-divisor",
+            "1024",
+        ]
     args = prepare_server_args(flags)
     assert args.prefix_cache_evict_policy == policy
     assert args.prefix_cache_gds_prefill_cost == (
@@ -405,6 +411,49 @@ def test_lru_refuses_unused_gds_cost():
     with pytest.raises(ValueError, match="gds policy"):
         prepare_server_args(
             ["--model", "x", "--prefix-cache-gds-prefill-cost", "1", "0"]
+        )
+
+
+@pytest.mark.parametrize("divisor", [None, 0, -1, float("nan"), float("inf")])
+def test_gds_host_requires_a_valid_recomputation_divisor(divisor):
+    with pytest.raises(ValueError, match="Host"):
+        ServerArgs(
+            model="x",
+            prefix_cache_evict_policy="gds",
+            prefix_cache_gds_prefill_cost=[1, 0],
+            prefix_cache_gds_host_cost_divisor=divisor,
+            kvstore_size=1,
+        )
+
+
+def test_gds_host_divisor_survives_cli_resolution():
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--prefix-cache-evict-policy",
+            "gds",
+            "--prefix-cache-gds-prefill-cost",
+            "1",
+            "0",
+            "--kvstore-size",
+            "1",
+            "--prefix-cache-gds-host-cost-divisor",
+            "1024",
+        ]
+    )
+    assert args.prefix_cache_gds_host_cost_divisor == 1024
+
+
+@pytest.mark.parametrize("policy", ["lru", "gds"])
+def test_unused_gds_host_divisor_is_rejected(policy):
+    with pytest.raises(ValueError, match="requires gds with a Host tier"):
+        ServerArgs(
+            model="x",
+            prefix_cache_evict_policy=policy,
+            prefix_cache_gds_prefill_cost=[1, 0] if policy == "gds" else None,
+            prefix_cache_gds_host_cost_divisor=1024,
+            disable_kvstore=True,
         )
 
 
@@ -437,6 +486,8 @@ def test_gds_disk_read_cost_survives_cli_resolution():
             "--prefix-cache-gds-disk-read-cost",
             "0.1",
             "0.000001",
+            "--prefix-cache-gds-host-cost-divisor",
+            "1024",
             "--disk-tier-paths",
             "/tmp/ts-disk-config-test",
             "--disk-tier-size-gb",

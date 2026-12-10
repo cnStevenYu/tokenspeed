@@ -124,6 +124,7 @@ struct RecoveryIndex::Impl {
         std::int32_t tokens;
         std::vector<std::vector<std::shared_ptr<Node>>> roots;
         Entry entry;
+        std::int64_t required_blocks{0};
         bool counted{false};
         bool queued{false};
         std::uint64_t visited{0};
@@ -296,6 +297,9 @@ struct RecoveryIndex::Impl {
         while (first < end) {
             auto count = std::bit_floor(static_cast<std::uint32_t>(end - first));
             while (static_cast<std::uint32_t>(first) % count != 0) count >>= 1;
+            if (record.required_blocks > std::numeric_limits<std::int64_t>::max() - count)
+                throw std::length_error("GDS required block count overflow");
+            record.required_blocks += count;
             record.roots[group].push_back(Intern(record, group, first, std::countr_zero(count)));
             first += static_cast<std::int32_t>(count);
         }
@@ -307,6 +311,50 @@ struct RecoveryIndex::Impl {
         if (!node.left) return node.first;
         const auto at = Missing(*node.left, first, end, tier);
         return at != end ? at : Missing(*node.right, first, end, tier);
+    }
+
+    double HostReadCost(const Record& record) const {
+        if (!store.HostPool() || record.required_blocks == 0) return 0;
+        return store.EvictionConfig().prefill_cost->Between(0, record.tokens) /
+               *store.EvictionConfig().host_cost_divisor / static_cast<double>(record.required_blocks);
+    }
+
+    template <typename ReadCounts>
+    std::optional<double> ReadCost(const Record& record, const ReadCounts& counts) const {
+        const auto& config = store.EvictionConfig();
+        const auto price = [&](auto&& self, const Node& node, std::size_t group) -> std::optional<double> {
+            const auto values = counts(node);
+            const auto length = node.past_end - node.first;
+            const auto device = values[kDevice];
+            if (device == length) return 0;
+            if (!store.HostPool()) return std::nullopt;
+            const double host = HostReadCost(record);
+            const double disk =
+                store.DiskPool() ? config.disk_block_costs.at(group) : std::numeric_limits<double>::infinity();
+            const auto missing = length - device;
+            if (values[kHostPending] == length && (host <= disk || values[kDisk] == 0)) return missing * host;
+            if (values[kDisk] == length && (disk <= host || values[kHostPending] == 0)) return missing * disk;
+            if (static_cast<std::int64_t>(device) + values[kHostPending] + values[kDisk] < length) return std::nullopt;
+            if (!node.left) {
+                if (values[kHostPending] && values[kDisk]) return std::min(host, disk);
+                if (values[kHostPending]) return host;
+                if (values[kDisk]) return disk;
+                return std::nullopt;
+            }
+            const auto left = self(self, *node.left, group);
+            if (!left) return std::nullopt;
+            const auto right = self(self, *node.right, group);
+            if (!right) return std::nullopt;
+            return *left + *right;
+        };
+        double total = 0;
+        for (std::size_t group = 0; group < record.roots.size(); ++group)
+            for (const auto& root : record.roots[group]) {
+                const auto value = price(price, *root, group);
+                if (!value) return std::nullopt;
+                total += *value;
+            }
+        return total;
     }
 
     template <typename MissingRange, typename ReadCounts>
@@ -373,6 +421,8 @@ struct RecoveryIndex::Impl {
                     result.disk_read_cost +=
                         static_cast<double>(end - first) * store.EvictionConfig().disk_block_costs.at(group);
             }
+            if (tier == CacheTier::kHost && store.UsesGds())
+                result.host_read_cost += static_cast<double>(end - first) * HostReadCost(record);
         };
         // Split only at residency changes in shared ranges, not once per
         // history key. Disk is a source for the logical Host suffix.
@@ -402,6 +452,9 @@ struct RecoveryIndex::Impl {
                 for (const auto& root : record.roots[range.group])
                     host_paths(host_paths, *root, range.group, range.first, range.past_end);
             }
+        }
+        if (store.UsesGds()) {
+            if (const auto cost = ReadCost(record, counts)) result.load_read_cost = *cost;
         }
         return result;
     }
@@ -860,6 +913,57 @@ RecoveryIndex::Entry RecoveryIndex::View::Resolve(const ContentHash& hash, bool 
             return state_->Missing(node, first, end, column, copy);
         },
         [&](const Impl::Node& node) -> const tokenspeed::Counts& { return state_->Counts(node); });
+}
+
+bool RecoveryIndex::View::HasLowerCopy(const CacheKey& key) const {
+    const auto& store = state_->index->store;
+    if (!store.HostPool()) return false;
+    if (const auto* leaf = state_->index->ranges.Find({key, 0})) return state_->Counts(*leaf)[kHostDiskPending] != 0;
+    return (store.HostPool() && store.Groups()[key.group_id].Index().Contains(*store.HostPool(), key)) ||
+           store.HasReservedHostKey(key) ||
+           (store.DiskPool() && store.Groups()[key.group_id].Index().Contains(*store.DiskPool(), key));
+}
+
+std::optional<double> RecoveryIndex::View::LoadCost(const ContentHash& hash, std::span<const Change> removals) const {
+    const auto& index = *state_->index;
+    if (!index.store.UsesGds()) throw std::logic_error("GDS read costs require the GDS policy");
+    const auto& record = *index.records.at(hash);
+    // Coordinates belong to this record's required ranges. A different branch
+    // can use the same block ordinal, so verify the key before masking it.
+    std::vector<std::array<std::vector<std::int32_t>, 3>> removed(record.roots.size());
+    for (const auto& change : removals) {
+        if (change.present) throw std::invalid_argument("GDS source projections accept removals only");
+        if (change.tier != CacheTier::kDevice && change.tier != CacheTier::kHost && change.tier != CacheTier::kDisk)
+            throw std::invalid_argument("GDS source projection has an invalid cache tier");
+        const auto group = change.key.group_id;
+        const auto* leaf = index.ranges.Find({change.key, 0});
+        if (!leaf || group >= record.roots.size()) continue;
+        const bool required = std::ranges::any_of(record.roots[group], [&](const auto& root) {
+            return leaf->first >= root->first && leaf->first < root->past_end;
+        });
+        if (!required || index.KeyAt(record, group, leaf->first) != change.key) continue;
+        const auto& values = state_->Counts(*leaf);
+        const auto tier = static_cast<std::size_t>(change.tier);
+        if (values[Column(change.tier)] && (change.tier != CacheTier::kHost || !leaf->pending))
+            removed[group][tier].push_back(leaf->first);
+    }
+    for (auto& group : removed)
+        for (auto& positions : group) {
+            std::ranges::sort(positions);
+            positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+        }
+    return index.ReadCost(record, [&](const Impl::Node& node) {
+        auto values = state_->Counts(node);
+        const auto group = node.key.last.group_id;
+        constexpr std::array columns{kDevice, kHostPending, kDisk};
+        for (std::size_t tier = 0; tier < columns.size(); ++tier) {
+            const auto& positions = removed[group][tier];
+            const auto first = std::lower_bound(positions.begin(), positions.end(), node.first);
+            const auto end = std::lower_bound(first, positions.end(), node.past_end);
+            values[columns[tier]] -= static_cast<std::int32_t>(end - first);
+        }
+        return values;
+    });
 }
 
 RecoveryIndex::RecoveryIndex(const CacheStore& store) : impl_{std::make_unique<Impl>(store)} {}

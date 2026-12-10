@@ -3990,14 +3990,19 @@ logical-loss trial needs them. Free capacity and safe redundant copies avoid
 that census. Optional Host copies cannot select logical loss; required landing
 and preservation demand retain the full ownership checks.
 
-Device pressure first tries copy-only relief without Host demand or watermark
-updates. Every affected survivor must retain all required logical inputs.
-This pass includes Disk and reserved Host dependencies, and retains partial
-relief when later migration or logical loss is still needed.
-Indexed mirrors and batch removals use the same eligibility and capacity checks
-as the candidate walk; failed attempts discard tentative changes. Subsequent
-migration reserves actual Host buckets and holds existing dependencies before
-Device release. The complete eligible census remains the capacity fallback.
+Device pressure ranks at most two fixed batches per recovery point: eligible
+exclusive Device copies with a legal Host, Disk or reserved Host alternative,
+and the remaining eligible exclusive copies. Both use one plan-local score
+order. A batch is priced in full before selection; its actual release stops
+at `Fits`, within that batch. A batch's score is a retention priority, not an
+exact price or bound for the shorter cut. Unowned Device copies enter the
+same order at zero cost. Shared copies retain the joint capacity recovery.
+Every affected survivor must retain its required logical inputs. Device-only
+release creates no Host demand and advances neither watermark. WB reserves
+actual Host buckets and holds dependencies before releasing sources. Host
+candidate enumeration is delayed until Host victims are needed or a logical
+loss needs their ownership checks. The complete eligible census remains the
+capacity fallback and includes copies already removed in this plan.
 
 Remaining preservation trials may reserve Host capacity. Failure to preserve
 cache content is not itself an admission failure or fresh rejection: the
@@ -4012,17 +4017,24 @@ group/bucket capacity may fail this retry. Exceptional block fallback has no
 finite single-unit exclusive score and does not advance either watermark.
 Failed attempts leave both tiers and committed statistics unchanged.
 
-For pressure in tier t, rank an eligible point by
-`stamp_t + C(fallback, position) / relief_t`, where
-`C(a,b) = D*(b-a) + E*(b-a)*(b+a)/200000`. The joint fallback is the nearest
-surviving usable ancestor without Disk. With Disk, subtract the point's read
-cost from the cheapest surviving ancestor's read-plus-prefill cost, including
-cold recomputation, and clamp the benefit at zero. Relief counts exclusive eligible slots in tier t,
+For pressure in tier t, rank the reference action by
+`stamp_t + recovery_cost / relief_t`, where
+`C(a,b) = D*(b-a) + E*(b-a)*(b+a)/200000`. The cost is the minimum of cold
+recomputation, the complete legal source mixture after the reference removals,
+and surviving ancestor read cost plus suffix recomputation. Host and Disk
+parts of one route add; overlapping copies of one key are not counted twice.
+An explicit Host cost divisor K assigns each of a point's N required keys
+`C(0, position) / K / N`, so a complete Host route costs `C(0, position) / K`.
+Source feasibility is separate from price; pending requires a reserved
+promise. Read-only projections do not mutate residency or acquire references.
+Logical loss prices its own two-tier removals, independently of a failed
+migration. Relief counts exclusive eligible slots in tier t,
 weighted by `1 / packing(group)`; cancelling proposed Host copies also
 relieves Host demand. Group/bucket `Fits` remains authoritative. State copies
 identify a logical point, but its KV stays when another survivor needs it.
 
-Tiered GDS builds a per-tier score index only when logical selection is needed.
+Tiered GDS builds its Device batch index under pressure, and its logical
+per-tier index only when logical selection is needed.
 Sharing changes update exclusive relief; a lost fallback updates descendant
 benefit. Reconcile changed routes and scores after commit or rollback before
 selecting the next minimum. Deterministic ordering and packing arithmetic must
@@ -4131,3 +4143,49 @@ row counts and payload bytes. Unsupported timing devices report no duration.
 These observations do not alter admission or retention. Full planning-attempt,
 cleaning and dependency-mutation profile spans include failed attempts; the
 committed-plan time counter alone is not total cache or scheduler CPU time.
+
+
+### GDS CPU profiling
+
+`TOKENSPEED_GDS_CPU_PROFILE_EVERY=N` samples every Nth tiered Device and Host
+planning attempt independently, including failed attempts and mirror shortcuts.
+Unset disables it. `demand_tier` identifies Device (0) or Host (1); `success`
+describes the placement attempt, not the client's request outcome. Optional
+Host copy rejection does not reject the request.
+The sampled attempt records thread CPU time (`CLOCK_THREAD_CPUTIME_ID`) and
+monotonic wall time for the core `FitDevice` stages. Child intervals are
+subtracted for `self_cpu_ns` and `self_wall_ns`; sum self times to attribute
+cost without double-counting nested helpers. Calls, maximum invocation times,
+first/last plan-state sizes, and the state at the largest CPU invocation are
+recorded per stage and tier. An unavailable CPU clock is printed as `-1`,
+never replaced with wall time.
+
+`gds_cpu_layout` records each group's block granularity, packing, shard count,
+indexed and potentially evictable entries, bound/partial parents, occupied
+slots, free slots by bucket, and placement demand. Its occupancy histogram
+maps occupied child slots to a physical-parent count. This is a sampled
+read-only census of live Device/Host placement, not a cache-reference snapshot
+or a full page/hash dump. The live layout remains unchanged while the planner
+trials its removals; stage `before`, `after`, and `max_cpu_before/after` show
+those plan-local candidates, recovery-layout keys, points, tentative removals,
+copies, drops and undo entries. Entry, initialization and cleanup stages have
+no Planner state reader and use zero placeholders in those fields; their
+physical layout still comes from the layout records. A dense Device census
+length counts indexed positions, including positions without an eligible copy,
+rather than an eligible-victim count. Reading diagnostics must not materialize a
+recovery layout or acquire references.
+
+One report per sampled attempt groups `gds_cpu_attempt`, `gds_cpu_layout` and
+`gds_cpu_stage` lines by process, thread, store and attempt. Report allocation
+and the physical layout census precede the attempt timer. Host demand assembly
+also precedes sampling. Logging follows all stage timers, and `gds_cpu_output`
+measures its cost separately. Nested clock
+and state-reading overhead still contributes to ancestor self time, so these
+are diagnostic samples, not a new throughput baseline. High sampling rates
+also add output and allocation work to the scheduler thread. Use a larger N
+for a sustained run and a small N for a short replay.
+
+An embedding may install a thread-local `GdsProfileSink` to consume the same
+record. Its lifetime covers its sampled attempts; sink exceptions are dropped
+without changing admission, rollback or ownership. No diagnostic output or
+state drives GDS selection.

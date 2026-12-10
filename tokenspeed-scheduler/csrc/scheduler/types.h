@@ -273,6 +273,7 @@ struct SchedulerConfig {
     bool evict_host_tail_checkpoints_first{false};
     std::optional<std::array<double, 2>> prefix_cache_gds_prefill_cost;
     std::vector<double> prefix_cache_gds_disk_block_costs;
+    std::optional<double> prefix_cache_gds_host_cost_divisor;
     PrefixCacheEvictionConfig ResolveEvictionConfig() const;
     // Checkpoints within this many later requests of the newest on their
     // branch rank as it does: 0 only the newest request's, 1 the previous

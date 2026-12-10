@@ -232,6 +232,7 @@ protected:
         cfg.peer_config->host_block_bytes = {1, 1};
         cfg.prefix_cache_evict_policy = "gds";
         cfg.prefix_cache_gds_prefill_cost = std::array{1.0, 0.5};
+        cfg.prefix_cache_gds_host_cost_divisor = cfg.HasHostCache() ? std::optional<double>{1024} : std::nullopt;
         SetTestSnapshotPool(cfg);
         return WithHostPackingFromDevice(cfg);
     }
@@ -440,6 +441,7 @@ SchedulerConfig PeerPolicyConfig(SchedulerConfig config, const PeerCacheScenario
     if (scenario.gds) {
         config.prefix_cache_evict_policy = "gds";
         config.prefix_cache_gds_prefill_cost = std::array{1.0, 0.5};
+        config.prefix_cache_gds_host_cost_divisor = config.HasHostCache() ? std::optional<double>{1024} : std::nullopt;
     }
     return config;
 }
@@ -1403,6 +1405,7 @@ TEST(PeerHostLandingGdsTest, OversizedExactBoundaryDoesNotConsumeOrEvictPages) {
     auto cfg = PeerConfigFor("reader", /*hybrid=*/true);
     cfg.prefix_cache_evict_policy = "gds";
     cfg.prefix_cache_gds_prefill_cost = std::array{1.0, 0.5};
+    cfg.prefix_cache_gds_host_cost_divisor = cfg.HasHostCache() ? std::optional<double>{1024} : std::nullopt;
     cfg.peer_config->max_host_landing_bytes = 2;
     Scheduler reader{cfg};
     ASSERT_TRUE(reader.EnableAsyncHostPeer());

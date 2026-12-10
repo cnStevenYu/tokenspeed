@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = page},
         CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0}};
     auto cache = MakeCoordinator(specs, page, device, false, nullptr, nullptr, nullptr, false, false, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    cache.ConfigureEviction(GdsForTest(cache, {0.25, 0}, {}));
     std::vector<std::int32_t> tokens(static_cast<std::size_t>(points) * page);
     std::iota(tokens.begin(), tokens.end(), 1);
     std::vector<std::string> hashes;

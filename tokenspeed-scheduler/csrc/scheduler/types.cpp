@@ -77,11 +77,16 @@ PrefixCacheEvictionConfig SchedulerConfig::ResolveEvictionConfig() const {
     }
     auto eviction = PrefixCacheEvictionConfig::Parse(prefix_cache_evict_policy, cost);
     eviction.disk_block_costs = prefix_cache_gds_disk_block_costs;
+    eviction.host_cost_divisor = prefix_cache_gds_host_cost_divisor;
     eviction.evict_host_tail_checkpoints_first = evict_host_tail_checkpoints_first;
     eviction.Validate();
     if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds &&
         (HasDiskCache() ? eviction.disk_block_costs.size() != cache_groups.size() : !eviction.disk_block_costs.empty()))
         throw std::invalid_argument("Scheduler: GDS Disk requires explicit per-group read costs, only with Disk");
+    if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds &&
+        (HasHostCache() != eviction.host_cost_divisor.has_value()))
+        throw std::invalid_argument(
+            "Scheduler: GDS requires an explicit Host cost divisor exactly when Host is enabled");
     return eviction;
 }
 

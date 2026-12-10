@@ -26,6 +26,7 @@
 #include <functional>
 
 #include "cache/core/prefetch.h"
+#include "cache/core/cache_change_observer.h"
 
 namespace tokenspeed {
 
@@ -98,6 +99,7 @@ private:
     CacheBlock object_;
     std::atomic<std::uint32_t> strong_count_{1};
     CacheBlockUniqueObserver* unique_observers_{nullptr};
+    CacheChangeSource ownership_changes_;
 };
 
 }  // namespace internal_cache_block_ref
@@ -118,6 +120,16 @@ public:
 
     std::uint32_t use_count() const noexcept;
     bool unique() const noexcept { return use_count() == 1; }
+    // A peer decrement becomes reclaimable after its owner-side completion.
+    bool unique_and_ready() const noexcept {
+        return control_ && control_->strong_count_.load(std::memory_order_acquire) == 1;
+    }
+    void ObserveOwnership(CacheChangeObserver& observer, CacheChangeObserver::Callback callback, void* context) const {
+        if (control_)
+            observer.Observe(control_->ownership_changes_, callback, context);
+        else
+            observer.Reset();
+    }
     // A hint for reading or releasing the block: prefetches its shared
     // control (owner count, location, pool) without reading it.
     void Prefetch() const noexcept {

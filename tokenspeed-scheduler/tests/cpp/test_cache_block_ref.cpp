@@ -45,6 +45,59 @@ static_assert(std::is_copy_assignable_v<CacheBlockRef>);
 static_assert(std::is_nothrow_move_constructible_v<CacheBlockRef>);
 static_assert(std::is_same_v<decltype(std::declval<const CacheBlockRef&>().operator->()), const CacheBlock*>);
 
+TEST(CacheBlockRefTest, OwnershipNotificationsRunOnlyAtControlThreadBoundaries) {
+    BlockPool pool{4, {1}};
+    auto owner = pool.AcquireBlock(0);
+    std::vector<CacheChange> changes;
+    CacheChangeObserver observer;
+    owner.ObserveOwnership(
+        observer,
+        [](void* context, CacheChange change) noexcept {
+            static_cast<std::vector<CacheChange>*>(context)->push_back(change);
+        },
+        &changes);
+    auto pin = owner;
+    auto second = owner;
+    EXPECT_EQ(changes, std::vector<CacheChange>{CacheChange::kChanged});
+    second.reset();
+    EXPECT_EQ(changes.size(), 1u);
+    std::vector<CacheBlockRef> pins{std::move(pin)};
+    PeerPinRelease release{pins};
+    std::thread peer{[&] { EXPECT_TRUE(release.Release()); }};
+    peer.join();
+    EXPECT_TRUE(owner.unique());
+    EXPECT_FALSE(owner.unique_and_ready());
+    EXPECT_EQ(changes.size(), 1u);
+    release.Close();
+    EXPECT_TRUE(owner.unique_and_ready());
+    EXPECT_EQ(changes, (std::vector<CacheChange>{CacheChange::kChanged, CacheChange::kChanged}));
+    owner.reset();
+    EXPECT_EQ(changes.back(), CacheChange::kRetired);
+    EXPECT_FALSE(observer.Observing());
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 4);
+}
+
+TEST(CacheBlockRefTest, OwnershipObserversCanCancelPendingObserversAndRebind) {
+    BlockPool pool{4, {1}};
+    auto owner = pool.AcquireBlock(0);
+    CacheChangeObserver cancelled, first;
+    int calls = 0;
+    owner.ObserveOwnership(cancelled, [](void* count, CacheChange) noexcept { ++*static_cast<int*>(count); }, &calls);
+    owner.ObserveOwnership(
+        first, [](void* observer, CacheChange) noexcept { static_cast<CacheChangeObserver*>(observer)->Reset(); },
+        &cancelled);
+    auto pin = owner;
+    EXPECT_EQ(calls, 0);
+    EXPECT_FALSE(cancelled.Observing());
+    auto other = pool.AcquireBlock(0);
+    other.ObserveOwnership(first, [](void* count, CacheChange) noexcept { ++*static_cast<int*>(count); }, &calls);
+    pin.reset();
+    EXPECT_EQ(calls, 0);
+    other.reset();
+    EXPECT_EQ(calls, 1);
+    EXPECT_FALSE(first.Observing());
+}
+
 TEST(CacheBlockRefTest, PeerUnpinDropsStrongReferenceBeforeOwnerCallbacks) {
     BlockPool pool(4, {1});
     const auto initial = pool.NumEmptyLcmBlocks();

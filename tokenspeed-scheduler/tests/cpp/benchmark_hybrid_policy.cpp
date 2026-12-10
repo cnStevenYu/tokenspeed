@@ -146,23 +146,27 @@ void CountSpan(const char* name, std::int64_t begin_ns, std::int64_t end_ns) {
 }
 }  // namespace
 
-// Compare read-only admission plans on an unchanged populated checkpoint chain.
+// Compare read-only admission plans; explicit churn adds/removes import metadata between attempts.
 // "blocked" has no reclaimable Host capacity; it measures migration/loss trials,
 // not a populated large Host cache or a complete scheduler round. Mirrored
 // and partial publish Host copies of all or half the checkpoint chain.
 int main(int argc, char** argv) {
-    if (argc != 9 && argc != 10 && argc != 14) {
+    if (argc != 9 && argc != 10 && argc != 11 && argc != 14) {
         std::cerr
             << "usage: hybrid_policy_benchmark lru|gds none|blocked|free|mirrored|partial|mixed|mixed_blocked|pressure "
                "points iterations "
                "kv_blocks checkpoint_pages branches warmups [write_back|write_through] [pending_points broken_points "
-               "free_host pending|acked]\n";
+               "free_host pending|acked] [churn|generic|churn_generic]\n";
         return 2;
     }
     const std::string policy = argv[1], host_mode = argv[2];
     const int points = std::stoi(argv[3]), iterations = std::stoi(argv[4]), kv_blocks = std::stoi(argv[5]),
               checkpoint_pages = std::stoi(argv[6]), branches = std::stoi(argv[7]), warmups = std::stoi(argv[8]);
     const bool pressure = host_mode == "pressure";
+    const std::string_view update_mode = argc == 11 ? argv[10] : "";
+    const bool churn = update_mode == "churn" || update_mode == "churn_generic";
+    const bool generic = update_mode == "generic" || update_mode == "churn_generic";
+    if (argc == 11 && !churn && !generic) return 2;
     if (pressure != (argc == 14)) return 2;
     if ((policy != "lru" && policy != "gds") ||
         (!pressure && host_mode != "none" && host_mode != "blocked" && host_mode != "free" && host_mode != "mirrored" &&
@@ -196,6 +200,7 @@ int main(int argc, char** argv) {
                  : static_cast<std::int64_t>(host_points) * (static_cast<std::int64_t>(checkpoint_pages) + 1) + 16;
     const auto branch_pages = history_pages / branches;
     if (branch_pages > std::numeric_limits<std::int32_t>::max() / page ||
+        (churn && branch_pages >= std::numeric_limits<std::int32_t>::max() / page) ||
         device_parents > std::numeric_limits<std::int32_t>::max() ||
         host_parents > std::numeric_limits<std::int32_t>::max())
         return 2;
@@ -295,6 +300,17 @@ int main(int argc, char** argv) {
     }
     std::vector<CacheBlockRef> device_pins, host_pins;
     while (device.NumEmptyLcmBlocks()) device_pins.push_back(device.AcquireBlock(0));
+    if (generic) {
+        // One published copy without a recovery registration disables the
+        // dense census. Both versions must enumerate real Device candidates,
+        // even with an otherwise mirrored or unchanged cache.
+        device_pins.pop_back();
+        auto orphan = device.AcquireBlock(0);
+        const std::array<std::int32_t, page> orphan_tokens{-1, 2, 3, 4};
+        const CacheKey key{.group_id = 0, .content_hash = HashPrefixPage(orphan_tokens, ContentHash{})};
+        cache.GroupPrefixIndex(0).Register(device, orphan, key, CacheCoordinatorTestAccess::NextAccessEpoch(cache), 0,
+                                           CacheBoundaryKind::kChunk, nullptr, {});
+    }
     if (host_mode == "blocked" || host_mode == "mixed_blocked")
         while (host.NumEmptyLcmBlocks()) host_pins.push_back(host.AcquireBlock(0));
     std::array<BlockTable, 2> tables;
@@ -304,14 +320,36 @@ int main(int argc, char** argv) {
     std::vector<double> timings;
     std::vector<double> cpu_timings;
     std::uint64_t victims = 0;
+    auto extension_hashes = histories.back();
+    extension_hashes.emplace_back();
+    const auto extension_tokens = churn ? static_cast<std::int32_t>(branch_pages * page + page) : 0;
+    std::vector<std::int32_t> extension(static_cast<std::size_t>(extension_tokens));
+    std::iota(extension.begin(), extension.end(), 1);
+    if (churn) extension.front() = branches;
     for (int repeat = 0; repeat < iterations + warmups; ++repeat) {
+        // An import adds an uncached KV/State suffix and retires it after the
+        // attempt. Unique identities exercise topology growth, holes and
+        // compaction rather than repeatedly previewing one fixed layout.
+        if (churn) {
+            const std::array<std::int32_t, page> suffix{repeat + 1000000, 2, 3, 4};
+            std::ranges::copy(suffix, extension.end() - page);
+            extension_hashes.back() = HashPrefixPage(suffix, ContentHash{histories.back().back()}).ToString();
+        }
         const auto cpu_begin = ThreadCpuTimeNs();
         const auto begin = std::chrono::steady_clock::now();
         {
+            std::optional<CacheCoordinator::RecoveryMetadata> metadata;
+            if (churn)
+                metadata.emplace(cache.TrackRecoveryMetadata(
+                    PromptPrefix{
+                        .prefix_hashes = extension_hashes, .tokens = extension, .max_tokens = extension_tokens},
+                    extension_tokens));
             auto plan = planAdmission(store, CheckpointAging{}, cache.Prober().ProbePrefix({}), demand, std::nullopt,
                                       std::nullopt, {}, {}, write_back);
             FatalCheck(plan.has_value(), "benchmark pressure plan fits");
             for (const auto& set : plan->eviction.victims) victims += set.members.size();
+            if (churn)
+                std::cerr << "churn_signature," << repeat << ',' << PlanSignature(store, plan->eviction, true) << '\n';
         }
         const auto end = std::chrono::steady_clock::now();
         const auto cpu_end = ThreadCpuTimeNs();

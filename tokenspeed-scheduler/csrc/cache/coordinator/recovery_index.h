@@ -35,6 +35,8 @@ namespace tokenspeed {
 class CacheStore;
 class RecoveryLayout;
 class CacheBlockRef;
+class CacheCandidateSource;
+class GdsCandidateCatalogue;
 class SessionCacheTag;
 
 struct RecoveryResidencyEvent {
@@ -47,6 +49,7 @@ struct RecoveryResidencyEvent {
     // The entry's session, for the demotion check a page map carries: a
     // session's demotion dates its entries back without marking them.
     std::weak_ptr<SessionCacheTag> session;
+    const CacheCandidateSource* candidate_source{nullptr};
 };
 struct RecoveryPromiseEvent {
     CacheKey key;
@@ -207,7 +210,8 @@ public:
     public:
         Residency() = default;
         Residency(RecoveryIndex& index, const CacheKey& key, CacheTier tier, const CacheBlockRef* block,
-                  const std::weak_ptr<SessionCacheTag>& session);
+                  const std::weak_ptr<SessionCacheTag>& session,
+                  const CacheCandidateSource* candidate_source = nullptr);
         Residency(const Residency&) = delete;
         Residency& operator=(const Residency&) = delete;
         Residency(Residency&& other) noexcept;
@@ -227,6 +231,7 @@ public:
     RecoveryIndex& operator=(const RecoveryIndex&) = delete;
     Registration Register(const ContentHash& hash, std::int32_t tokens);
     void Apply(const RecoveryResidencyEvent& event);
+    GdsCandidateCatalogue& CandidateCatalogue(CacheTier tier) const;
     void Apply(const RecoveryPromiseEvent& event);
     const Entry& At(const ContentHash& hash) const;
     std::vector<Leaf> Leaves() const;

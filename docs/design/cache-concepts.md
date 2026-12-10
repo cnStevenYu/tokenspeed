@@ -3958,12 +3958,50 @@ logical slots, with exact State and required windows at the same boundary.
 Published copies are readable; reserved Host copies are preservation promises.
 LRU uses the joint matcher without maintaining the GDS range index.
 
-Immutable path coordinates can be reused while leaf topology is unchanged.
+Recovery coordinates start as heavy paths. Between plans, new leaves append
+chains without renumbering existing positions; retired leaves leave inactive
+holes, and re-registering the same key revives its coordinates. An absent
+earlier key can join a registered window later. Keys retained in holes are
+metadata, never cache owners. When holes exceed both 1024 and the live key
+count, the next layout read compacts them; the same read releases all
+coordinates for an empty registry. After a layout read, coordinate space is
+bounded by `2 * live_keys + 1024`.
+A reader holding a layout keeps an immutable snapshot: topology changes then
+start a new layout. Initial construction, snapshot replacement and amortized
+compaction still build the live forest. Incremental paths may contain one
+interval per appended chain, rather than the initial heavy-path logarithmic
+bound; this trades small interval growth for avoiding a full-key rebuild at
+every new checkpoint.
+
 Indexed Device references follow residency and relocation without pinning
-blocks. Plans validate layout and membership versions, and apply current owner,
+blocks. A persistent non-owning residency registry includes entries published
+before their recovery leaves exist. Registration places just the new keys;
+retirement removes their positions. Unregistered resident entries keep the
+dense view unavailable, without repeated full-index rescans. Session membership
+belongs to the residency and retires with its last entry. Initial construction
+or coordinate replacement rebases this registry once. Plans apply current owner,
 request protection and capacity checks before using them.
-Each cached Device position owns its session membership; removing its last
-position retires the tag from the census.
+
+Device and Host also maintain non-owning candidate catalogues. Prefix entries,
+block ownership boundaries, relocation and session demotion notify these
+catalogues on the control thread; repeated notifications coalesce until the
+next admission reads them. Peer decrements publish eligibility only through
+their existing owner-side completion. Entry-owned notification sources and
+observer handles retire borrowed keys before their owners disappear. Catalogue
+slots are reusable; layout append and retirement change only the corresponding
+positions. First attachment and coordinate replacement may rebase all entries.
+
+Persistent slot and position ranges summarize eligible capacity and candidate
+minima. Generic Device and ordinary Host admission borrow these summaries;
+request protection, reclaim aliases and tentative removals change sparse
+plan-local paths. Host minima preserve the full eviction ordering, including
+same-epoch metadata updates. Unowned Device and free Host selection keep one
+minimum per unused route interval, rather than enumerating every free copy.
+Host mirror and optional placement share this cursor and skip protected
+dependency intervals without loading complete eviction epochs.
+These summaries describe physical qualification, not a persistent GDS score
+order: fixed-batch construction and logical survivor selection remain owned
+by the attempt.
 
 With Host, a pressure plan overlays hypothetical residency changes without
 mutating the index. Overlay mutations refresh only routes watching changed
@@ -3973,7 +4011,9 @@ survivors change, and rollback restores coverage with the route overlay.
 Placement may remove a duplicate or reserve a migration;
 only the joint logical choice may lose a recovery identity. Every originally
 ready, Disk-recoverable or guaranteed-pending survivor must have a legal final route. Physical
-eligibility, heavy-path coordinates, coverage and selection remain plan-local.
+request eligibility, coverage and selection remain plan-local; recovery
+coordinates, the residency registry and candidate qualification persist across
+admissions.
 The no-Host planner retains its versioned heap and explicit block fallback.
 There is no persistent selection heap or constant-time pressure guarantee.
 
@@ -3984,6 +4024,12 @@ outer trial. Demand alone does not invalidate coverage. A failed single-block
 Host demand may be reused only within the same plan, group and bucket until
 placement changes; multi-block failures are not reused for single blocks.
 Every refused row still contributes to rejection accounting.
+Range-count overrides allocate only changed node slots, and placement protection
+allocates coverage pages on first use. Neither initializes a full-DAG array at
+the start of an attempt. Copying an overlay copies its modified slots and
+routes, and nested rollback removes overrides absent before the trial.
+These are synchronous updates on the existing scheduling path; no worker or
+delayed score publication participates in admission.
 
 Host placement gathers Device candidates and held State only when its first
 logical-loss trial needs them. Free capacity and safe redundant copies avoid

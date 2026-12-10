@@ -22,12 +22,14 @@
 #include <memory>
 #include <string>
 
+#include "cache/core/cache_change_observer.h"
+
 namespace tokenspeed {
 // Cache hints never own a block. A shared prefix drops its exclusive owner,
 // so ending one session cannot age another session's reusable prefix.
 struct SessionCacheTag {
     std::string id;
-    bool demoted{false};
+    CacheSessionDemotion demoted;
     bool ended{false};
 };
 using SessionCacheOwner = std::shared_ptr<SessionCacheTag>;

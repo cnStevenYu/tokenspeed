@@ -21,6 +21,7 @@
 #include "cache/coordinator/recovery_index.h"
 
 #include "cache/coordinator/gds_coverage.h"
+#include "cache/coordinator/gds_candidate_index.h"
 
 #include "cache/prefix/flat_pointer_index.h"
 
@@ -112,7 +113,7 @@ struct RecoveryIndex::Impl {
                 if (right) std::erase(right->parents, this);
             } else if (listed) {
                 owner.RemoveMirror(*this);
-                owner.layout.reset();
+                owner.RetireLayoutLeaf(key.last);
                 owner.leaves.erase(leaf_position);
             }
             owner.ranges.ExtractObject(key, *this);
@@ -136,6 +137,8 @@ struct RecoveryIndex::Impl {
     };
 
     const CacheStore& store;
+    std::array<std::unique_ptr<GdsCandidateCatalogue>, 2> candidate_catalogues;
+    std::array<bool, 2> candidate_bootstrapped{};
     // Declared before records: registration roots are destroyed while both
     // node registries still exist. Parents are non-owning; children own ranges.
     struct NodeKey {
@@ -171,18 +174,17 @@ struct RecoveryIndex::Impl {
             mirrors.insert(&leaf);
         }
     }
-    // Coordinates depend on leaf keys and their parents. Residency changes only affect routes.
-    std::shared_ptr<const RecoveryLayout> layout;
+    // Append/retire in place between plans. A retained reader gets an immutable
+    // snapshot; changing its topology starts a new layout instead.
+    std::shared_ptr<RecoveryLayout> layout;
     std::weak_ptr<const RecoveryLayout> device_layout;
-    // Whether device_pages has followed every join and leave since it was
-    // built; false leaves the next read to rebuild it.
-    bool device_pages_complete{false};
+    std::size_t unplaced_device_pages{0};
     std::vector<const CacheBlockRef*> device_pages;
     std::vector<std::uint32_t> device_groups;
     using DeviceSessionCounts =
         std::map<std::weak_ptr<SessionCacheTag>, std::size_t, std::owner_less<std::weak_ptr<SessionCacheTag>>>;
-    // Each cached Device position owns one membership in the session census.
-    // Replacing or removing the position retires its old membership.
+    // Each residency owns its session membership, including keys that have not
+    // acquired recovery coordinates yet. No cache block is retained here.
     class DeviceSessionUse {
     public:
         DeviceSessionUse() = default;
@@ -217,9 +219,44 @@ struct RecoveryIndex::Impl {
         DeviceSessionCounts* counts_{nullptr};
         DeviceSessionCounts::iterator entry_{};
     };
-    // The census outlives the owning memberships in the position array.
+    // The census outlives the owning memberships in the residency registry.
     DeviceSessionCounts device_session_counts;
-    std::vector<DeviceSessionUse> device_sessions;
+    struct DeviceEntry {
+        const CacheBlockRef* block;
+        DeviceSessionUse session;
+    };
+    std::unordered_map<CacheKey, DeviceEntry, CacheKeyHash> device_entries;
+    bool device_registry_initialized{false};
+    void AppendLayoutLeaf(const Leaf& leaf) {
+        if (!layout) return;
+        if (layout.use_count() != 1) {
+            layout.reset();
+            return;
+        }
+        const auto pos = layout->Append(leaf);
+        for (auto& catalogue : candidate_catalogues) catalogue->Map(leaf.key, pos, layout->Size(), layout.get());
+        if (device_layout.lock() != layout) return;
+        device_pages.resize(layout->Size());
+        device_groups.resize(layout->Size());
+        if (const auto entry = device_entries.find(leaf.key); entry != device_entries.end()) {
+            device_pages[pos] = entry->second.block;
+            device_groups[pos] = leaf.key.group_id;
+            _assert(unplaced_device_pages > 0, "a newly indexed resident key was previously unplaced");
+            --unplaced_device_pages;
+        }
+    }
+    void RetireLayoutLeaf(const CacheKey& key) {
+        if (!layout) return;
+        if (layout.use_count() != 1) {
+            layout.reset();
+            return;
+        }
+        const auto pos = layout->Retire(key);
+        for (auto& catalogue : candidate_catalogues) catalogue->Map(key, std::nullopt, layout->Size(), layout.get());
+        if (device_layout.lock() != layout) return;
+        if (device_entries.contains(key)) ++unplaced_device_pages;
+        device_pages[pos] = nullptr;
+    }
     // Records own the range DAG. An index slot stays with each live range;
     // a retired slot links to the next one without allocating at destruction.
     static constexpr auto kNoSlot = std::numeric_limits<std::size_t>::max();
@@ -246,7 +283,10 @@ struct RecoveryIndex::Impl {
     std::uint64_t range_visits{0};
     std::uint64_t disk_route_losses{0};
     std::size_t ready{0}, device_ready{0}, pending{0}, disk_recoverable{0}, broken{0};
-    explicit Impl(const CacheStore& store) : store{store} {}
+    explicit Impl(const CacheStore& store)
+        : store{store},
+          candidate_catalogues{std::make_unique<GdsCandidateCatalogue>(store, CacheTier::kDevice),
+                               std::make_unique<GdsCandidateCatalogue>(store, CacheTier::kHost)} {}
 
     CacheKey KeyAt(const Record& record, std::size_t group, std::int32_t block) const {
         if (store.GroupIsState(group))
@@ -285,7 +325,7 @@ struct RecoveryIndex::Impl {
                 store.DiskPool() && store.Groups()[group].Index().Contains(*store.DiskPool(), key.last);
             UpdateUnions(node->counts, node->pending);
             node->leaf_position = leaves.insert(leaves.end(), node.get());
-            layout.reset();
+            AppendLayoutLeaf({node->key.last, node->previous});
             node->listed = true;
             UpdateMirror(*node);
         }
@@ -547,26 +587,28 @@ struct RecoveryIndex::Impl {
         }
     }
 
-    // Follows one Device entry into the page map instead of rescanning the
-    // index (IndexedDevicePages). The map holds the address of the entry's
-    // own block reference, which a relocation rewrites in place, so only a
-    // join or a leave changes it. Anything the current layout cannot place
-    // leaves the map for a full rebuild, as does a layout change.
+    // Track every entry before recovery registration too. A later new leaf
+    // places just this entry, rather than rediscovering the entire prefix index.
     void TrackDevicePage(const RecoveryResidencyEvent& event) {
-        if (!device_pages_complete || layout == nullptr || device_layout.lock() != layout) return;
-        const auto position = layout->Position(event.key);
-        if (!position) {
-            device_pages_complete = false;
-            return;
-        }
         if (event.present) {
-            _assert(device_pages[*position] == nullptr, "a joining Device page fills a free position");
-            device_pages[*position] = event.block;
-            device_groups[*position] = event.key.group_id;
-            device_sessions[*position] = DeviceSessionUse{device_session_counts, event.session};
+            const bool added =
+                device_entries
+                    .try_emplace(event.key,
+                                 DeviceEntry{event.block, DeviceSessionUse{device_session_counts, event.session}})
+                    .second;
+            FatalCheck(added, "one Device residency per key");
         } else {
-            device_pages[*position] = nullptr;
-            device_sessions[*position] = {};
+            device_entries.erase(event.key);
+        }
+        if (!layout || device_layout.lock() != layout) return;
+        if (const auto position = layout->Position(event.key)) {
+            device_pages[*position] = event.present ? event.block : nullptr;
+            device_groups[*position] = event.key.group_id;
+        } else if (event.present) {
+            ++unplaced_device_pages;
+        } else {
+            _assert(unplaced_device_pages > 0, "a leaving unplaced entry belongs to the residency registry");
+            --unplaced_device_pages;
         }
     }
 
@@ -591,13 +633,15 @@ struct RecoveryIndex::Impl {
 struct RecoveryIndex::PlacementProtection::State {
     const Impl& index;
     enum class Coverage : std::uint8_t { kUnknown, kUnused, kRequired };
-    std::vector<Coverage> coverage;
+    static constexpr std::size_t page_size = 256;
+    std::unordered_map<std::size_t, std::array<Coverage, page_size>> coverage;
+    Coverage& CoverageAt(std::size_t slot) { return coverage[slot / page_size][slot % page_size]; }
 
     std::vector<Path> paths;
-    explicit State(const Impl& index) : index{index}, coverage(index.next_free_slot.size(), Coverage::kUnknown) {}
+    explicit State(const Impl& index) : index{index} {}
     void AddRoot(const Impl::Node& node) {
-        if (coverage[node.slot] == Coverage::kRequired) return;
-        coverage[node.slot] = Coverage::kRequired;
+        if (CoverageAt(node.slot) == Coverage::kRequired) return;
+        CoverageAt(node.slot) = Coverage::kRequired;
         const auto* first = &node;
         while (first->left) first = first->left.get();
         paths.push_back({first->key.last, node.key.last});
@@ -612,7 +656,7 @@ struct RecoveryIndex::PlacementProtection::State {
         Protect(*node.right, first, end);
     }
     bool IsRequired(const Impl::Node& node) {
-        auto& value = coverage[node.slot];
+        auto& value = CoverageAt(node.slot);
         if (value != Coverage::kUnknown) return value == Coverage::kRequired;
         const bool result = std::ranges::any_of(node.parents, [&](const auto* parent) { return IsRequired(*parent); });
         value = result ? Coverage::kRequired : Coverage::kUnused;
@@ -623,7 +667,7 @@ struct RecoveryIndex::PlacementProtection::State {
     template <typename ReadCounts>
     void ProtectDevice(const Impl::Record& record, std::size_t column, const ReadCounts& counts) {
         const auto visit = [&](auto&& self, const Impl::Node& node) -> void {
-            if (coverage[node.slot] == Coverage::kRequired) return;
+            if (CoverageAt(node.slot) == Coverage::kRequired) return;
             const auto backed = counts(node)[column];
             if (backed == node.past_end - node.first) return;
             if (!backed) {
@@ -669,11 +713,9 @@ bool RecoveryIndex::PlacementProtection::Required(const CacheKey& key) {
 
 struct RecoveryIndex::View::State {
     Impl* index;
-    // Dense counts overlay keyed by node slot. counts_gen[slot]==counts_generation
-    // means the slot holds a live override; otherwise the node's own counts apply.
-    std::vector<tokenspeed::Counts> counts_dense;
-    std::vector<std::uint64_t> counts_gen;
-    std::uint64_t counts_generation{1};
+    // Allocate overrides only for ranges affected by this plan. Node slots can
+    // be large after cache growth; touching one key must not zero the whole DAG.
+    std::unordered_map<std::size_t, tokenspeed::Counts> counts;
     std::unordered_map<ContentHash, Entry> routes;
     std::unordered_set<CacheKey, CacheKeyHash> required_device_keys;
     std::uint64_t rejection_epoch{0};
@@ -689,26 +731,10 @@ struct RecoveryIndex::View::State {
     std::vector<std::size_t> transactions;
 
     explicit State(Impl& index) : index{&index} {}
-    State(const State& other)
-        : index{other.index},
-          counts_dense{other.counts_dense},
-          counts_gen{other.counts_gen},
-          counts_generation{other.counts_generation},
-          routes{other.routes} {}
+    State(const State& other) : index{other.index}, counts{other.counts}, routes{other.routes} {}
 
-    bool HasCounts(const Impl::Node& node) const {
-        return node.slot < counts_gen.size() && counts_gen[node.slot] == counts_generation;
-    }
     tokenspeed::Counts& AcquireCounts(const Impl::Node& node, const tokenspeed::Counts& default_value) {
-        if (node.slot >= counts_dense.size()) {
-            counts_dense.resize(index->next_free_slot.size(), {});
-            counts_gen.resize(index->next_free_slot.size(), 0);
-        }
-        if (counts_gen[node.slot] != counts_generation) {
-            counts_dense[node.slot] = default_value;
-            counts_gen[node.slot] = counts_generation;
-        }
-        return counts_dense[node.slot];
+        return counts.try_emplace(node.slot, default_value).first->second;
     }
     void RefreshRejections() {
         index->FlushRoutes();
@@ -717,15 +743,15 @@ struct RecoveryIndex::View::State {
         rejection_epoch = index->epoch;
     }
     const tokenspeed::Counts& Counts(const Impl::Node& node) const {
-        if (HasCounts(node)) return counts_dense[node.slot];
-        return node.counts;
+        const auto found = counts.find(node.slot);
+        return found == counts.end() ? node.counts : found->second;
     }
     void SetCounts(const Impl::Node& node, const tokenspeed::Counts& value) {
-        const bool has = HasCounts(node);
-        const tokenspeed::Counts& current = has ? counts_dense[node.slot] : node.counts;
+        const auto found = counts.find(node.slot);
+        const auto& current = found == counts.end() ? node.counts : found->second;
         if (current == value) return;
         if (!transactions.empty()) {
-            undo.emplace_back(CountUndo{&node, has ? std::optional{current} : std::nullopt});
+            undo.emplace_back(CountUndo{&node, found == counts.end() ? std::nullopt : std::optional{current}});
         }
         AcquireCounts(node, node.counts) = value;
     }
@@ -748,7 +774,7 @@ struct RecoveryIndex::View::State {
                 if (count->previous)
                     AcquireCounts(*count->node, count->node->counts) = *count->previous;
                 else
-                    counts_gen[count->node->slot] = 0;
+                    counts.erase(count->node->slot);
             } else {
                 auto& route = std::get<RouteUndo>(change);
                 if (route.previous)
@@ -975,9 +1001,10 @@ RecoveryIndex::MutationBatch::~MutationBatch() {
     if (--index_.impl_->batch_depth == 0) index_.impl_->FlushRoutes();
 }
 RecoveryIndex::Residency::Residency(RecoveryIndex& index, const CacheKey& key, CacheTier tier,
-                                    const CacheBlockRef* block, const std::weak_ptr<SessionCacheTag>& session)
+                                    const CacheBlockRef* block, const std::weak_ptr<SessionCacheTag>& session,
+                                    const CacheCandidateSource* candidate_source)
     : index_{&index}, key_{key}, tier_{tier} {
-    index.Apply(RecoveryResidencyEvent{key, tier, true, block, session});
+    index.Apply(RecoveryResidencyEvent{key, tier, true, block, session, candidate_source});
 }
 RecoveryIndex::Residency::Residency(Residency&& other) noexcept
     : index_{std::exchange(other.index_, nullptr)}, key_{other.key_}, tier_{other.tier_} {}
@@ -1074,6 +1101,13 @@ void RecoveryIndex::Apply(const RecoveryResidencyEvent& event) {
     ProfileSpan profile_span{"RecoveryIndex::Residency"};
     impl_->Set(event.key, PhysicalColumn(event.tier), event.present);
     if (event.tier == CacheTier::kDevice) impl_->TrackDevicePage(event);
+    if (event.tier != CacheTier::kDisk) {
+        auto& catalogue = *impl_->candidate_catalogues[static_cast<std::size_t>(event.tier)];
+        if (event.present && event.candidate_source)
+            catalogue.Add(*event.candidate_source);
+        else if (!event.present)
+            catalogue.Erase(event.key);
+    }
 }
 void RecoveryIndex::Apply(const RecoveryPromiseEvent& event) {
     ProfileSpan profile_span{"RecoveryIndex::Promise"};
@@ -1108,12 +1142,37 @@ std::shared_ptr<const RecoveryLayout> RecoveryIndex::Layout(std::span<const Leaf
         leaves.push_back(leaf);
     }
     if (leaves.empty()) {
-        if (!impl_->layout) impl_->layout = std::make_shared<RecoveryLayout>(Leaves());
+        const auto& layout = impl_->layout;
+        // Amortize compaction over retired keys. Empty registries release all
+        // coordinates; retained snapshots continue to own their old layout.
+        if (!layout || (layout->LiveSize() == 0 && layout->Size() != 0) ||
+            (layout->Size() - layout->LiveSize() > std::max(std::size_t{1024}, layout->LiveSize())))
+            impl_->layout = std::make_shared<RecoveryLayout>(Leaves());
         return impl_->layout;
     }
     // Preview-only leaves must never enter the cached layout.
     return std::make_shared<RecoveryLayout>(std::move(leaves));
 }
+GdsCandidateCatalogue& RecoveryIndex::CandidateCatalogue(CacheTier tier) const {
+    if (tier == CacheTier::kDisk)
+        throw std::invalid_argument("Disk is a recovery source, not a candidate pressure tier");
+    const auto t = static_cast<std::size_t>(tier);
+    auto& catalogue = *impl_->candidate_catalogues[t];
+    if (!impl_->candidate_bootstrapped[t]) {
+        const auto* pool = tier == CacheTier::kDevice ? &impl_->store.DevicePool() : impl_->store.HostPool();
+        if (pool) {
+            std::size_t entries = 0;
+            for (const auto& group : impl_->store.Groups()) entries += group.Index().NumEntries(*pool);
+            if (entries != catalogue.Size())
+                for (const auto& group : impl_->store.Groups())
+                    group.Index().VisitCandidateSources(*pool, [&](const auto& source) { catalogue.Add(source); });
+        }
+        impl_->candidate_bootstrapped[t] = true;
+    }
+    catalogue.Bind(Layout({}));
+    return catalogue;
+}
+
 std::span<const CacheBlockRef* const> RecoveryIndex::IndexedDevicePages() const {
     auto& impl = *impl_;
     const auto& pool = impl.store.DevicePool();
@@ -1121,39 +1180,41 @@ std::span<const CacheBlockRef* const> RecoveryIndex::IndexedDevicePages() const 
     const auto layout = Layout({});
     for (const auto& group : groups)
         if (group.Index().HasDemotedEntries(pool)) return {};
-    // The map follows every join and leave itself (TrackDevicePage), so it is
-    // rebuilt only when it could not: a new layout, or an entry it could not
-    // place. A membership count would force one rebuild per committed plan,
-    // which is the cost this tracking exists to remove.
-    const bool rebuild = impl.device_layout.lock() != layout || !impl.device_pages_complete;
-    if (rebuild) {
-        std::vector<const CacheBlockRef*> pages(layout->Size());
-        std::vector<std::uint32_t> groups_at(layout->Size());
-        impl.device_sessions.clear();
-        impl.device_sessions.resize(layout->Size());
-        bool complete = true;
-        for (const auto& group : groups) {
-            group.Index().VisitIndexedBlocks(
-                pool, [&](const CacheKey& key, const CacheBlockRef& ref, const SessionCacheOwner& session) {
-                    const auto pos = layout->Position(key);
-                    if (!pos) {
-                        complete = false;
-                    } else {
-                        pages[*pos] = &ref;
-                        groups_at[*pos] = key.group_id;
-                        impl.device_sessions[*pos] = Impl::DeviceSessionUse{impl.device_session_counts, session};
-                    }
-                });
-        }
-        if (!complete) {
-            pages.clear();
-            impl.device_sessions.clear();
-        }
-        impl.device_pages = std::move(pages);
-        impl.device_groups = std::move(groups_at);
-        impl.device_layout = layout;
-        impl.device_pages_complete = complete;
+    if (!impl.device_registry_initialized) {
+        std::size_t entries = 0;
+        for (const auto& group : groups) entries += group.Index().NumEntries(pool);
+        // RecoveryIndex can also be constructed against an already populated
+        // store. Seed those pre-existing residencies once, on the first read.
+        if (impl.device_entries.size() != entries)
+            for (const auto& group : groups)
+                group.Index().VisitIndexedBlocks(
+                    pool, [&](const CacheKey& key, const CacheBlockRef& ref, const SessionCacheOwner& session) {
+                        if (!impl.device_entries.contains(key))
+                            impl.TrackDevicePage({key, CacheTier::kDevice, true, &ref, session});
+                    });
+        impl.device_registry_initialized = true;
     }
+    // Initial construction, snapshot replacement and amortized compaction
+    // rebase coordinates once. Ordinary registration and residency changes
+    // have already updated just their positions.
+    if (impl.device_layout.lock() != layout) {
+        ProfileSpan profile_span{"RecoveryIndex::DevicePageRebase"};
+        impl.device_pages.assign(layout->Size(), nullptr);
+        impl.device_groups.resize(layout->Size());
+        impl.unplaced_device_pages = 0;
+        for (const auto& [key, entry] : impl.device_entries) {
+            if (const auto pos = layout->Position(key)) {
+                impl.device_pages[*pos] = entry.block;
+                impl.device_groups[*pos] = key.group_id;
+            } else {
+                ++impl.unplaced_device_pages;
+            }
+        }
+        impl.device_layout = layout;
+    }
+    // An orphan remains in the persistent registry. Repeated reads do not
+    // rescan the prefix index while waiting for its recovery registration.
+    if (impl.unplaced_device_pages != 0) return {};
     // Sharing may clear a session tag. A stale demotion only forces the
     // general walk. New entries always advance the membership version.
     for (const auto& entry : impl.device_session_counts)

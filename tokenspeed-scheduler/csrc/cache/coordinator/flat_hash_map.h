@@ -155,6 +155,13 @@ public:
         size_ = 0;
     }
 
+    // Read-only inspection; the visitor must not mutate this table.
+    template <typename Visit>
+    void ForEach(const Visit& visit) const {
+        if (size_ == 0) return;
+        for (const auto& slot : slots_)
+            if (!Traits::IsEmpty(slot.key)) visit(slot.key, slot.mapped);
+    }
     std::size_t size() const noexcept { return size_; }
     bool empty() const noexcept { return size_ == 0; }
 
@@ -217,6 +224,10 @@ public:
     bool contains(const Key& key) const { return keys_.contains(key); }
     bool Erase(const Key& key) { return keys_.Erase(key); }
     void clear() { keys_.clear(); }
+    template <typename Visit>
+    void ForEach(const Visit& visit) const {
+        keys_.ForEach([&](const auto& key, const auto&) { visit(key); });
+    }
     std::size_t size() const noexcept { return keys_.size(); }
     bool empty() const noexcept { return keys_.empty(); }
 

@@ -40,6 +40,7 @@ void CacheBlockControl::retain() noexcept {
     // synchronize separately, so incrementing requires only atomicity.
     const auto count = strong_count_.fetch_add(1, std::memory_order_relaxed) & ~kPending;
     FatalCheck(count != 0 && count < kPending - 1, "cannot retain a destroyed or saturated CacheBlockControl");
+    if (count == 1) ownership_changes_.Changed();
 }
 
 void CacheBlockControl::release() noexcept {
@@ -50,12 +51,14 @@ void CacheBlockControl::release() noexcept {
 
 void CacheBlockControl::finishRelease(std::uint32_t state) noexcept {
     if (state == 0) {
+        ownership_changes_.Retire();
         while (unique_observers_ != nullptr) {
             unique_observers_->Reset();
         }
         object_.OwnerPool().destroyBlockControl(this);
         return;
     }
+    if (state == 1) ownership_changes_.Changed();
     if (state == 1 && unique_observers_ != nullptr) {
         // Detach before callbacks: a callback can cancel another observer or
         // release the last owner, including destroying this control.

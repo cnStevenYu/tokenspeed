@@ -22,10 +22,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <optional>
 #include <span>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 #include "cache/coordinator/recovery_index.h"
@@ -40,35 +42,40 @@ struct RecoveryInterval {
     bool operator==(const RecoveryInterval&) const = default;
 };
 
-// Heavy-path coordinates for the current dependency forest. A checkpoint's
-// history/window path becomes O(log(leaves)) intervals, not one edge per KV.
-// Coordinates are immutable and shared while the dependency forest is unchanged.
+// Start with heavy-path coordinates, then append new dependency chains without
+// renumbering existing positions. Retired keys leave holes until compaction.
+// RecoveryIndex mutates this only when no reader holds a snapshot.
 class RecoveryLayout {
+    struct IndexedKey {
+        CacheKey key;
+        std::size_t index;
+        bool active{true};
+    };
     struct KeyOf {
-        const CacheKey& operator()(const CacheKey* key) const { return *key; }
+        const CacheKey& operator()(const IndexedKey* key) const { return key->key; }
     };
 
 public:
-    explicit RecoveryLayout(std::vector<RecoveryIndex::Leaf> leaves) : positions_(leaves.size()), by_key_{nullptr} {
+    explicit RecoveryLayout(std::vector<RecoveryIndex::Leaf> leaves)
+        : positions_(leaves.size()), by_key_{nullptr}, live_size_{leaves.size()} {
         ProfileSpan profile_span{"RecoveryLayout::Build"};
         const auto n = leaves.size();
         // Preserve child order without allocating a vector for every KV leaf.
         std::vector<std::size_t> first_child(n, n), last_child(n, n), next_sibling(n, n);
-        parents_.assign(n, n);
+        parents_.assign(n, missing);
         heads_.resize(n);
-        // The index points into keys_, so keep these addresses stable.
-        keys_.reserve(n);
         for (auto& leaf : leaves) {
-            const auto& key = keys_.emplace_back(std::move(leaf.key));
-            by_key_.FindOrInsert(key, [&] { return &key; });
+            const auto& key = keys_.emplace_back(IndexedKey{std::move(leaf.key), keys_.size()});
+            by_key_.FindOrInsert(key.key, [&] { return &key; });
         }
         std::vector<std::size_t> roots;
         for (std::size_t i = 0; i < n; ++i) {
             const auto* parent = leaves[i].previous ? by_key_.Find(*leaves[i].previous) : nullptr;
-            if (!parent)
+            if (!parent) {
                 roots.push_back(i);
-            else {
-                const auto p = static_cast<std::size_t>(parent - keys_.data());
+                if (leaves[i].previous) waiting_[*leaves[i].previous].push_back(i);
+            } else {
+                const auto p = parent->index;
                 parents_[i] = p;
                 if (first_child[p] == n)
                     first_child[p] = i;
@@ -110,10 +117,46 @@ public:
     RecoveryLayout& operator=(const RecoveryLayout&) = delete;
 
     std::size_t Size() const { return positions_.size(); }
-    const CacheKey& KeyAt(std::size_t position) const { return keys_[indices_[position]]; }
+    std::size_t LiveSize() const { return live_size_; }
+    const CacheKey& KeyAt(std::size_t position) const { return keys_[indices_[position]].key; }
     std::optional<std::size_t> Position(const CacheKey& key) const {
         const auto* found = by_key_.Find(key);
-        return found ? std::optional{positions_[static_cast<std::size_t>(found - keys_.data())]} : std::nullopt;
+        return found && found->active ? std::optional{positions_[found->index]} : std::nullopt;
+    }
+    std::size_t Append(const RecoveryIndex::Leaf& leaf) {
+        if (const auto* found = by_key_.Find(leaf.key)) {
+            auto& key = keys_[found->index];
+            FatalCheck(!key.active, "an incremental recovery leaf is new or retired");
+            key.active = true;
+            ++live_size_;
+            return positions_[key.index];
+        }
+        const auto n = Size();
+        const auto& key = keys_.emplace_back(IndexedKey{leaf.key, n});
+        by_key_.FindOrInsert(key.key, [&] { return &key; });
+        const auto* parent = leaf.previous ? by_key_.Find(*leaf.previous) : nullptr;
+        FatalCheck(!parent || parent->index != n, "a recovery leaf is not its own parent");
+        parents_.push_back(parent ? parent->index : missing);
+        heads_.push_back(parent && positions_[parent->index] + 1 == n ? heads_[parent->index] : n);
+        positions_.push_back(n);
+        indices_.push_back(n);
+        if (!parent && leaf.previous) waiting_[*leaf.previous].push_back(n);
+        // A window can register its successor before the earlier history.
+        if (const auto children = waiting_.find(leaf.key); children != waiting_.end()) {
+            for (auto child : children->second) parents_[child] = n;
+            waiting_.erase(children);
+        }
+        ++live_size_;
+        return n;
+    }
+    std::size_t Retire(const CacheKey& leaf) {
+        const auto* found = by_key_.Find(leaf);
+        FatalCheck(found && found->active, "a retiring recovery leaf has live coordinates");
+        keys_[found->index].active = false;
+        --live_size_;
+        // Live recovery ranges still own every key inside their paths. Keeping
+        // the retired parent link joins chains without retaining cache blocks.
+        return positions_[found->index];
     }
     std::vector<RecoveryInterval> Intervals(std::span<const RecoveryIndex::Path> paths) const {
         std::vector<RecoveryInterval> result;
@@ -143,12 +186,15 @@ public:
 private:
     std::size_t indexOf(const CacheKey& key) const {
         const auto* found = by_key_.Find(key);
-        FatalCheck(found != nullptr, "a selected recovery path has an indexed endpoint");
-        return static_cast<std::size_t>(found - keys_.data());
+        FatalCheck(found != nullptr && found->active, "a selected recovery path has a live indexed endpoint");
+        return found->index;
     }
+    static constexpr auto missing = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> positions_, parents_, heads_, indices_;
-    std::vector<CacheKey> keys_;
-    FlatPointerIndex<const CacheKey*, CacheKey, KeyOf, CacheKeyHash> by_key_;
+    std::deque<IndexedKey> keys_;
+    FlatPointerIndex<const IndexedKey*, CacheKey, KeyOf, CacheKeyHash> by_key_;
+    std::unordered_map<CacheKey, std::vector<std::size_t>, CacheKeyHash> waiting_;
+    std::size_t live_size_;
 };
 
 // Count and XOR of live users over the layout. Lazy range subtraction skips

@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include "cache/core/cache_candidate_source.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
@@ -448,9 +450,12 @@ public:
         linkCommonEntry(cache_index, entry_it);
         if (cache_index.boundary_tree) {
             if (auto* checkpoints = cache_index.boundary_tree->GdsCheckpoints()) {
-                entry.recovery_residency =
-                    RecoveryIndex::Residency{*checkpoints->RecoveryDependencies(), key,
-                                             cache_index.boundary_entry_kind.tier, &entry.block_ref, entry.session};
+                entry.recovery_residency = RecoveryIndex::Residency{*checkpoints->RecoveryDependencies(),
+                                                                    key,
+                                                                    cache_index.boundary_entry_kind.tier,
+                                                                    &entry.block_ref,
+                                                                    entry.session,
+                                                                    &entry.candidate_source};
             }
         }
         if (newly_cached != nullptr) {
@@ -669,6 +674,7 @@ public:
                     // last request/transfer owner releases this block. Ordinary
                     // temporary Find() references need no index maintenance.
                     cache_entry.available_order.Suspend();
+                    cache_entry.candidate_source.Changed();
                     cache_entry.unique_observer.Observe(cache_entry.block_ref, restoreAvailable, &cache_entry);
                 }
             }
@@ -719,6 +725,13 @@ public:
                                                  .metadata = metadataOf(entry),
                                                  .pinned = !entry.block_ref.unique()});
         }
+    }
+
+    template <typename Visit>
+    void VisitCandidateSources(const BlockPool& pool, const Visit& visit) const {
+        const auto* entries = findCacheEntries(pool);
+        if (!entries) return;
+        for (const auto& entry : entries->entries) visit(entry.candidate_source);
     }
 
     // Maintenance inspection only: borrowing neither pins the block nor
@@ -1097,6 +1110,7 @@ public:
             // suspends its order node only if it actually reaches this entry.
             match.blocks[i] = entry_it->block_ref;
             entry_it->was_acquired = true;
+            entry_it->candidate_source.Changed();
             recordCheckpointUse(*entry_it, CheckpointUseEvent::Cause::kAcquire);
             mergeSession(*entry_it, session);
             touchEntry(*cache_index, entry_it, access_epoch);
@@ -1156,7 +1170,7 @@ public:
 
 private:
     struct CacheEntry {
-        explicit CacheEntry(const CacheKey& key) : key{key} {}
+        explicit CacheEntry(const CacheKey& key) : key{key}, candidate_source{this, CandidateSnapshot} {}
 
         // The entry's key in by_key, fixed for its lifetime.
         const CacheKey key;
@@ -1185,10 +1199,27 @@ private:
         BoundaryTree::Hold boundary;
         RecoveryIndex::Residency recovery_residency;
         std::shared_ptr<const CleaningRegistration> cleaning_registration;
+        // Retire candidate borrows before the entry's metadata and references.
+        CacheCandidateSource candidate_source;
+        static CacheCandidateSnapshot CandidateSnapshot(const void* context) {
+            const auto& entry = *static_cast<const CacheEntry*>(context);
+            return {&entry.key,
+                    &entry.block_ref,
+                    entry.session,
+                    entry.last_access_epoch,
+                    entry.logical_block_index,
+                    entry.boundary_kind,
+                    entry.was_acquired,
+                    entry.demoted,
+                    !entry.available_order.Suspended()};
+        }
     };
 
     static void mergeSession(CacheEntry& entry, const SessionCacheOwner& session) {
-        if (entry.session != session) entry.session.reset();
+        if (entry.session != session) {
+            entry.session.reset();
+            entry.candidate_source.Changed();
+        }
     }
 
     struct EntryKey {
@@ -1266,6 +1297,7 @@ private:
     static void restoreAvailable(void* context) noexcept {
         auto& entry = *static_cast<CacheEntry*>(context);
         entry.available_order.Resume();
+        entry.candidate_source.Changed();
     }
 
     static CachedBlockMetadata metadataOf(const CacheEntry& cache_entry) noexcept {
@@ -1307,6 +1339,7 @@ private:
         if (entry_it->session && entry_it->session->demoted) access_epoch = 0;
         const std::uint64_t previous_epoch = entry_it->last_access_epoch;
         if (previous_epoch == access_epoch) {
+            entry_it->candidate_source.Changed();
             return;
         }
         entry_it->last_access_epoch = access_epoch;
@@ -1323,6 +1356,7 @@ private:
         const EvictionOrder key = evictionOrder(*entry_it);
         entry_it->available_order.Rekey(key);
         if (entry_it->common_order.Registered()) entry_it->common_order.Rekey(key);
+        entry_it->candidate_source.Changed();
     }
     // Demote's and MarkDemoted's common step.
     void markDemoted(CacheEntries& cache_index, CacheEntryIterator entry_it, std::uint64_t epoch) {
@@ -1330,6 +1364,7 @@ private:
         touchEntry(cache_index, entry_it, epoch);
         ++cache_index.demoted_count;
         entry_it->demoted = true;
+        entry_it->candidate_source.Changed();
     }
 
     // An entry joined `location`'s parent at `epoch` (ParentEntries).

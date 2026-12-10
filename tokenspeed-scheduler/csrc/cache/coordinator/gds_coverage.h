@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #pragma once
+#include "cache/coordinator/recovery_interval.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -36,12 +37,6 @@
 #include "utils.h"
 
 namespace tokenspeed {
-struct RecoveryInterval {
-    std::size_t first;
-    std::size_t past_end;
-    bool operator==(const RecoveryInterval&) const = default;
-};
-
 // Start with heavy-path coordinates, then append new dependency chains without
 // renumbering existing positions. Retired keys leave holes until compaction.
 // RecoveryIndex mutates this only when no reader holds a snapshot.

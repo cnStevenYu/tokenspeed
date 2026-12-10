@@ -341,10 +341,9 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
 
 std::optional<CacheBlockLocation> CacheStore::LocationOf(const BlockPool& pool, std::size_t group_index,
                                                          const CacheKey& key) const {
-    // The reference from Find must not outlive this lookup: an eviction that
-    // follows requires the index to be the block's only owner.
-    const CacheBlockRef block = groups_[group_index].Index().Find(pool, key);
-    return block ? std::optional<CacheBlockLocation>{block->Location()} : std::nullopt;
+    // Borrow location metadata. A temporary cache reference would emit pin and
+    // unpin notifications and dirty GDS candidates for a read-only lookup.
+    return groups_[group_index].Index().LocationOf(pool, key);
 }
 
 void CacheStore::ValidateProgress(const RequestProgress& progress) const {

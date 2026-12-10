@@ -33,6 +33,7 @@
 
 #include "cache/coordinator/gds_coordinate_order.h"
 #include "cache/coordinator/gds_coverage.h"
+#include "cache/coordinator/gds_route_coverage.h"
 
 namespace tokenspeed {
 
@@ -142,6 +143,58 @@ struct DropRelief {
         ordinary -= other.ordinary;
         return *this;
     }
+};
+
+// Borrow the committed logical tree without copying its endpoints. Physical
+// relief belongs to the pressure tier and is queried only for affected runs.
+class GdsDropCoverage {
+public:
+    using Run = GdsRouteCoverage::Value;
+    void Bind(const GdsRouteCoverage& counts, std::span<const std::size_t> owners,
+              const std::unordered_map<std::size_t, std::size_t>& units) {
+        counts_ = counts;
+        owners_ = owners;
+        units_ = &units;
+    }
+    template <typename Count, typename Exclusive>
+    void Initialize(std::size_t limit, Count count, Exclusive exclusive) const {
+        counts_.Visit({0, limit}, 1, [&](auto range, auto value) {
+            if (value.users == 1) exclusive(units_->at(value.owners), count(range.first, range.past_end));
+        });
+    }
+    Run At(std::size_t position) const {
+        auto value = counts_.At(position);
+        if (value.users == 1) value.owners = units_->at(value.owners) + 1;
+        return value;
+    }
+    template <typename Visit>
+    void Exclusive(RecoveryInterval range, std::size_t owner, Visit visit) const {
+        for (auto found : counts_.Exclusive(range, owners_[owner - 1])) visit(found.first, found.past_end);
+    }
+    template <typename Visit>
+    void Unowned(RecoveryInterval range, Visit visit) const {
+        for (auto found : counts_.Unowned(range)) visit(found.first, found.past_end);
+    }
+    template <typename Visit>
+    void Adjust(RecoveryInterval range, std::size_t owner, int delta, Visit visit) {
+        // Save the root, then publish the new count before the visitor removes
+        // actual pages. Its eligibility callbacks must see the updated users.
+        const auto before = counts_;
+        counts_.Adjust(range, owners_[owner - 1], delta);
+        before.Visit(range, delta < 0 ? 2 : 1, [&](auto changed, auto old) {
+            auto after = old;
+            after.users += delta;
+            after.owners ^= owners_[owner - 1];
+            if (old.users == 1) old.owners = units_->at(old.owners) + 1;
+            if (after.users == 1) after.owners = units_->at(after.owners) + 1;
+            visit(changed.first, changed.past_end, old, after);
+        });
+    }
+
+private:
+    GdsRouteCoverage counts_;
+    std::span<const std::size_t> owners_;
+    const std::unordered_map<std::size_t, std::size_t>* units_{};
 };
 
 class DropIntervals {

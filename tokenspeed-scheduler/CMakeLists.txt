@@ -69,6 +69,7 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/cache/coordinator/gds_planner.cpp
     csrc/cache/coordinator/publication_preview.cpp
     csrc/cache/coordinator/gds_candidate_index.cpp
+    csrc/cache/coordinator/gds_route_coverage.cpp
     csrc/cache/coordinator/gds_tiered.cpp
     csrc/cache/coordinator/gds_profile.cpp
     csrc/cache/coordinator/recovery_index.cpp

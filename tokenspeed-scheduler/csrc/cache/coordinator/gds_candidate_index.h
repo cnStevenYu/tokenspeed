@@ -26,9 +26,11 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <memory_resource>
 #include <map>
 #include <set>
 #include <optional>
+#include <queue>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -102,31 +104,97 @@ private:
 // including extra reclaim candidates beyond the captured catalogue slots.
 class GdsCandidateRangeView {
 public:
+    // Walk the initial eligible set without rekeying every ancestor after
+    // each removal. Callers may remove returned candidates while walking.
+    class Cursor {
+    public:
+        Cursor(const GdsCandidateRangeView& view, std::span<const RecoveryInterval> ranges, bool unplaced,
+               bool coordinate_order);
+        std::optional<GdsCandidateId> Next();
+
+    private:
+        struct Branch {
+            std::size_t node;
+            std::uint64_t first, width;
+            GdsCandidateId candidate;
+        };
+        struct Compare {
+            const GdsCandidateRangeView* view;
+            bool coordinate_order;
+            bool operator()(const Branch& a, const Branch& b) const;
+        };
+        void Add(std::size_t node, std::uint64_t first, std::uint64_t width, RecoveryInterval range);
+        void Add(std::size_t node, std::uint64_t first, std::uint64_t width);
+        const GdsCandidateRangeView& view_;
+        bool unplaced_;
+        std::priority_queue<Branch, std::vector<Branch>, Compare> queue_;
+    };
     GdsCandidateRangeView(const GdsCandidateRanges& base, const void* context, GdsCandidateRanges::Less less)
-        : base_{base}, context_{context}, less_{less}, width_{base.Width()} {}
+        : base_{base},
+          context_{context},
+          less_{less},
+          width_{base.Width()},
+          eligible_{base.At(base.Root()).value.eligible} {}
     void Set(std::size_t position, GdsCandidateSummary value);
+    void SetLeaf(std::size_t leaf, GdsCandidateSummary value);
+    void Clear();
+    GdsCandidateId FirstPosition(std::size_t first, std::size_t end) const;
     GdsCandidateSummary Query(std::size_t first, std::size_t end) const;
     GdsCandidateSummary Total() const { return Query(0, width_); }
+    std::int64_t EligibleCount() const { return eligible_; }
 
 private:
+    class Summaries {
+    public:
+        Summaries() = default;
+        Summaries(const Summaries& other);
+        const GdsCandidateSummary* Find(std::size_t node) const;
+        void Set(std::size_t node, GdsCandidateSummary value);
+        bool MarkDirty(std::size_t node);
+        void ClearDirty(std::size_t node);
+        void Clear();
+
+    private:
+        struct Page;
+        Page& Acquire(std::size_t node);
+        std::pmr::monotonic_buffer_resource storage_;
+        std::deque<Page*> pages_;
+    };
+    struct Update {
+        std::size_t position;
+        GdsCandidateSummary value;
+    };
+    void Flush() const;
+    void Dirty(std::size_t node) const;
+    void FlushDirty() const;
     GdsCandidateSummary Merge(GdsCandidateSummary a, GdsCandidateSummary b) const;
     std::size_t BaseNode(std::size_t node, std::uint64_t first, std::uint64_t width) const;
     GdsCandidateSummary Value(std::size_t node, std::uint64_t first, std::uint64_t width) const;
-    GdsCandidateSummary Set(std::size_t node, std::uint64_t first, std::uint64_t width, std::size_t position,
-                            GdsCandidateSummary value);
+    GdsCandidateSummary Set(std::size_t node, std::uint64_t first, std::uint64_t width,
+                            std::span<const Update> updates) const;
     GdsCandidateSummary Query(std::size_t node, std::uint64_t first, std::uint64_t width, std::size_t begin,
                               std::size_t end) const;
+    GdsCandidateId FirstPosition(std::size_t node, std::uint64_t first, std::uint64_t width, std::size_t begin,
+                                 std::size_t end) const;
+    bool empty_base_{false};
     const GdsCandidateRanges& base_;
     const void* context_;
     GdsCandidateRanges::Less less_;
     std::uint64_t width_;
-    std::unordered_map<std::uint64_t, GdsCandidateSummary> overrides_;
+    std::int64_t eligible_;
+    // Existing base nodes have stable IDs; only absent branches need coordinate keys.
+    mutable Summaries by_node_;
+    mutable std::unordered_map<std::uint64_t, GdsCandidateSummary> overrides_;
+    mutable std::vector<Update> pending_;
+    mutable std::array<std::vector<std::size_t>, 64> changed_;
+    mutable bool native_dirty_{false};
 };
 
 // One minimum per unused coverage interval, not one node per free copy.
 class GdsCandidateFrontier {
     struct Choice {
         std::size_t first, end, candidate;
+        bool dirty{false};
     };
     struct Compare {
         const void* context;
@@ -138,23 +206,42 @@ class GdsCandidateFrontier {
     };
 
 public:
+    class Cursor {
+    public:
+        explicit Cursor(const GdsCandidateFrontier& frontier);
+        std::optional<GdsCandidateId> Next();
+
+    private:
+        static std::vector<RecoveryInterval> Ranges(const GdsCandidateFrontier& frontier);
+        const GdsCandidateFrontier& frontier_;
+        GdsCandidateRangeView::Cursor positions_, unplaced_;
+        std::optional<GdsCandidateId> position_, unplaced_candidate_;
+    };
     GdsCandidateFrontier(GdsCandidateRangeView& positions, GdsCandidateRangeView& slots, const void* context,
-                         GdsCandidateRanges::Less less)
-        : positions_{positions}, slots_{slots}, context_{context}, less_{less}, order_{Compare{context, less}} {}
+                         GdsCandidateRanges::Less less, bool coordinate_order)
+        : positions_{positions},
+          slots_{slots},
+          context_{context},
+          less_{less},
+          coordinate_order_{coordinate_order},
+          order_{Compare{context, less}} {}
     void Add(std::size_t first, std::size_t end);
     void Remove(std::size_t first, std::size_t end);
     void Refresh(std::size_t position);
     std::optional<std::size_t> First() const;
 
 private:
-    void Insert(std::size_t first, std::size_t end);
-    void Erase(std::map<std::size_t, Choice>::iterator it);
+    void Flush() const;
+    void Insert(std::size_t first, std::size_t end) const;
+    void Erase(std::map<std::size_t, Choice>::iterator it) const;
     GdsCandidateRangeView& positions_;
     GdsCandidateRangeView& slots_;
     const void* context_;
     GdsCandidateRanges::Less less_;
-    std::map<std::size_t, Choice> intervals_;
-    std::set<Choice, Compare> order_;
+    bool coordinate_order_;
+    mutable std::map<std::size_t, Choice> intervals_;
+    mutable std::set<Choice, Compare> order_;
+    mutable std::vector<std::size_t> pending_;
 };
 
 class GdsCandidateCatalogue {
@@ -171,11 +258,14 @@ public:
     void Flush();
     std::size_t Slots() const;
     std::size_t Size() const;
+    bool CoordinateOrderEligible() const;
     const GdsCandidateInfo* Find(GdsCandidateId id) const;
     std::optional<GdsCandidateId> Find(const CacheKey& key) const;
     std::optional<GdsCandidateId> Find(CacheBlockLocation location) const;
     GdsCandidateId AtPosition(std::size_t position) const;
     bool Before(GdsCandidateId a, GdsCandidateId b) const;
+    std::size_t SlotLeaf(GdsCandidateId id) const;
+    std::size_t PositionLeaf(GdsCandidateId id) const;
     const GdsCandidateRanges& BySlot() const;
     const GdsCandidateRanges& ByPosition() const;
 

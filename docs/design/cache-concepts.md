@@ -3973,27 +3973,23 @@ interval per appended chain, rather than the initial heavy-path logarithmic
 bound; this trades small interval growth for avoiding a full-key rebuild at
 every new checkpoint.
 
-Indexed Device references follow residency and relocation without pinning
-blocks. A persistent non-owning residency registry includes entries published
-before their recovery leaves exist. Registration places just the new keys;
-retirement removes their positions. Unregistered resident entries keep the
-dense view unavailable, without repeated full-index rescans. Session membership
-belongs to the residency and retires with its last entry. Initial construction
-or coordinate replacement rebases this registry once. Plans apply current owner,
-request protection and capacity checks before using them.
-
-Device and Host also maintain non-owning candidate catalogues. Prefix entries,
-block ownership boundaries, relocation and session demotion notify these
+Device and Host maintain one non-owning candidate catalogue per tier. Prefix
+entries, block ownership boundaries, relocation and session demotion notify these
 catalogues on the control thread; repeated notifications coalesce until the
 next admission reads them. Peer decrements publish eligibility only through
 their existing owner-side completion. Entry-owned notification sources and
 observer handles retire borrowed keys before their owners disappear. Catalogue
 slots are reusable; layout append and retirement change only the corresponding
-positions. First attachment and coordinate replacement may rebase all entries.
+positions. Position-to-candidate lookup uses sparse fixed-size pages and a
+segmented directory; repeated queries index a page directly. Layout extension
+does not initialize or copy a full position array. First attachment
+and coordinate replacement may rebase all entries. Pinning changes qualification,
+not the resident position or the selected route's users. Coordinate accumulation
+order remains independent of candidate representation; logical relief is always
+measured in LCM blocks (`1 / packing` per slot).
 
 Persistent slot and position ranges summarize eligible capacity and candidate
-minima. Generic Device and ordinary Host admission borrow these summaries;
-request protection, reclaim aliases and tentative removals change sparse
+minima. Device and Host admission borrow these summaries; request protection, reclaim aliases and tentative removals change sparse
 plan-local paths. Host minima preserve the full eviction ordering, including
 same-epoch metadata updates. Unowned Device and free Host selection keep one
 minimum per unused route interval, rather than enumerating every free copy.
@@ -4003,17 +3999,30 @@ These summaries describe physical qualification, not a persistent GDS score
 order: fixed-batch construction and logical survivor selection remain owned
 by the attempt.
 
-With Host, a pressure plan overlays hypothetical residency changes without
-mutating the index. Overlay mutations refresh only routes watching changed
-ranges; untouched ordinary routes read the resident result. Copy alternatives
+Recovery registrations own stable, nonzero coverage owner IDs. The resident
+index maintains the count and XOR of users of each selected Device and Host
+route, updating only changed route intervals. Retirement journals the departing
+contribution with its registration; the next snapshot applies it before admission.
+Coverage retains a weak layout identity so it does not force layout replacement
+on every append. Coordinate replacement and amortized compaction rebase coverage
+once. Unchanged routes share immutable interval descriptors across admissions.
+
+With Host, admission borrows immutable coverage roots and overlays hypothetical
+residency changes without mutating the resident index. Range updates copy only
+touched tree paths and combine equal uniform children; there are no layout-sized
+count arrays or per-position updates for a route change. Free Host frontiers
+consume zero-coverage intervals and their transitions. Preview-held routes are
+excluded because their physical inputs are protected. Trial rollback marks route
+differences and reconciles after the source view has restored its state.
+Overlay mutations refresh only routes watching changed ranges; untouched ordinary routes read the resident result. Copy alternatives
 are resolved separately. A plan reuses its coverage until residency or logical
 survivors change, and rollback restores coverage with the route overlay.
 Placement may remove a duplicate or reserve a migration;
 only the joint logical choice may lose a recovery identity. Every originally
 ready, Disk-recoverable or guaranteed-pending survivor must have a legal final route. Physical
-request eligibility, coverage and selection remain plan-local; recovery
-coordinates, the residency registry and candidate qualification persist across
-admissions.
+request eligibility, hypothetical coverage and selection remain plan-local;
+recovery coordinates, committed coverage and candidate qualification persist
+across admissions.
 The no-Host planner retains its versioned heap and explicit block fallback.
 There is no persistent selection heap or constant-time pressure guarantee.
 
@@ -4028,8 +4037,8 @@ Range-count overrides allocate only changed node slots, and placement protection
 allocates coverage pages on first use. Neither initializes a full-DAG array at
 the start of an attempt. Copying an overlay copies its modified slots and
 routes, and nested rollback removes overrides absent before the trial.
-These are synchronous updates on the existing scheduling path; no worker or
-delayed score publication participates in admission.
+Selection and trial updates stay on the existing scheduling path. Background
+numeric coverage refresh does not perform candidate selection.
 
 Host placement gathers Device candidates and held State only when its first
 logical-loss trial needs them. Free capacity and safe redundant copies avoid
@@ -4235,3 +4244,35 @@ An embedding may install a thread-local `GdsProfileSink` to consume the same
 record. Its lifetime covers its sampled attempts; sink exceptions are dropped
 without changing admission, rollback or ownership. No diagnostic output or
 state drives GDS selection.
+
+### GDS admission overlays and committed coverage updates
+
+Tiered GDS borrows the committed Device/Host selected-route coverage roots and
+immutable path descriptors. Logical users/XOR use stable recovery-record owner
+IDs; physical weighted relief is queried from each pressure tier's candidate
+view. A plan changes only the affected coverage paths. Dropping a point detaches
+its index while removing actual copies, then reconciles survivor routes against
+the updated recovery view. Trial rollback restores the source view before the
+next coverage reconciliation.
+
+Host reservations have a sorted weighted position summary plus sparse changes.
+Range relief must not scan the entire reservation set for every coverage run.
+Candidate views combine pending leaf changes before their next query, updating
+each affected ancestor once; free frontiers refresh once per changed interval.
+Removal undo batches never cross a nested trial's checkpoint.
+
+Committed route coverage changes travel as immutable numeric range deltas to a
+worker owned by the recovery index. The worker holds no cache references, prefix
+entries, or layout pointers. Admission borrows a published version and applies
+the remaining log tail locally without waiting for the worker. The root and its
+consumed log prefix are published together; a coordinate generation replacement
+rejects old worker results. This preserves exact current coverage and mirrored
+rank decisions despite different worker progress. Route resolution, publication,
+physical eligibility, trial changes, actual cuts, and allocation remain on the
+control thread. Initial coordinate rebases still require rebuilding the live
+contributions; background coverage does not eliminate that work.
+
+Location-only lookups borrow prefix-index metadata. They must not temporarily
+acquire a cache block reference: pin/unpin notifications would invalidate the
+candidate catalogue even though the committed cache state did not change.
+Transfers and requests acquire references explicitly when they need ownership.

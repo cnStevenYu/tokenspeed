@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #pragma once
+#include "cache/coordinator/gds_route_coverage.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -148,6 +149,7 @@ public:
         // residency changes and transaction retirement invalidate that proof.
         bool TryRemoveDeviceCopy(const CacheKey& key);
         const Entry& At(const ContentHash& hash) const;
+        bool HasRouteOverride(const ContentHash& hash) const;
         Entry Resolve(const ContentHash& hash, bool allow_device_copy) const;
         bool Present(const CacheKey& key, CacheTier tier) const;
         // A valid lower copy, including a reserved Host promise. Never mutates the view.
@@ -232,18 +234,15 @@ public:
     Registration Register(const ContentHash& hash, std::int32_t tokens);
     void Apply(const RecoveryResidencyEvent& event);
     GdsCandidateCatalogue& CandidateCatalogue(CacheTier tier) const;
+    // Committed route users, with immutable roots borrowed by an admission.
+    GdsCoverageSnapshot CoverageSnapshot() const;
+    std::optional<GdsCoverageRecord> CoverageRecord(const ContentHash& hash) const;
+    std::uint64_t CoverageRebases() const;
     void Apply(const RecoveryPromiseEvent& event);
     const Entry& At(const ContentHash& hash) const;
     std::vector<Leaf> Leaves() const;
     bool HasLeaf(const CacheKey& key) const;
     std::shared_ptr<const RecoveryLayout> Layout(std::span<const Leaf> publication_leaves) const;
-    // One borrowed Device ref per committed leaf position. An empty view also
-    // covers unregistered or demoted pages, which require the ordered census.
-    std::span<const CacheBlockRef* const> IndexedDevicePages() const;
-    // The group of each position's Device key, for a plan that reads the page
-    // map: the layout answers the same in two dependent lookups, this in one.
-    // Empty together with IndexedDevicePages.
-    std::span<const std::uint32_t> IndexedDeviceGroups() const;
     // Visit same-key published Device/Host copies, deepest boundary first.
     void VisitDeviceMirrors(const std::function<bool(const CacheKey&)>& visit) const;
     // Host sources used by currently available routes containing any migrating key.

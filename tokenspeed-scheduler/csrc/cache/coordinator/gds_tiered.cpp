@@ -39,6 +39,7 @@
 #include "cache/coordinator/eviction_plan.h"
 #include "cache/coordinator/gds_coverage.h"
 #include "cache/coordinator/gds_drop_index.h"
+#include "cache/coordinator/gds_copy_relief.h"
 #include "cache/coordinator/gds_candidate_index.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 
@@ -65,22 +66,24 @@ struct Component {
 };
 struct Coverage;
 struct Work {
+    std::pmr::monotonic_buffer_resource scratch;
     RecoveryIndex::View view;
     std::shared_ptr<Coverage> coverage;
-    std::unordered_set<std::size_t> dirty_routes;
-    std::array<std::unordered_set<std::size_t>, 2> removed;
-    KeySet copies;
-    std::unordered_set<std::size_t> dropped;
+    std::pmr::unordered_set<std::size_t> dirty_routes;
+    std::array<std::pmr::unordered_set<std::size_t>, 2> removed;
+    std::pmr::unordered_set<CacheKey, CacheKeyHash> copies;
+    std::pmr::unordered_set<std::size_t> dropped;
     GdsEvictionStats stats;
     GdsTrace trace;
     std::vector<ContentHash> fresh_rejections;
-    explicit Work(const RecoveryIndex& index) : view{index} {}
+    explicit Work(const RecoveryIndex& index)
+        : view{index},
+          dirty_routes{&scratch},
+          removed{std::pmr::unordered_set<std::size_t>{&scratch}, std::pmr::unordered_set<std::size_t>{&scratch}},
+          copies{&scratch},
+          dropped{&scratch} {}
     Work(const Work&) = delete;
     Work& operator=(const Work&) = delete;
-};
-struct CoverageCounts {
-    std::array<std::vector<std::int64_t>, 2> users;
-    std::array<std::vector<std::size_t>, 2> owners;
 };
 // The scalar facts a plan reads from a recovery route. A logical drop keeps
 // each point's paths separately as layout intervals, so the plan copies these
@@ -101,16 +104,11 @@ struct Coverage {
     // Per point: its route's flags and layout intervals, so a route change is
     // applied as a difference between the old and new interval sets.
     std::vector<RouteState> routes;
-    std::vector<std::array<std::vector<RecoveryInterval>, 2>> paths;
+    std::vector<std::shared_ptr<const GdsCoveragePaths>> paths;
     std::vector<bool> active;
-    CoverageCounts counts;
-    struct FreeHostCandidates {
-        // Only the positions a Host copy occupies, so this costs the Host
-        // census rather than the whole recovery layout.
-        std::unordered_map<std::size_t, std::size_t> at_position;
-        std::set<std::size_t> available;
-    };
-    std::optional<FreeHostCandidates> free_host;
+    std::vector<std::size_t> owners;
+    std::unordered_map<std::size_t, std::size_t> units_by_owner;
+    std::array<GdsRouteCoverage, 2> counts;
     std::unique_ptr<GdsCandidateFrontier> catalogue_free_host;
 };
 
@@ -119,7 +117,7 @@ struct Coverage {
 class Planner {
     struct RemovalUndo {
         std::size_t tier;
-        std::size_t component;
+        std::vector<std::size_t> components;
     };
     struct CopyUndo {
         CacheKey key;
@@ -150,7 +148,6 @@ class Planner {
             if (!committed_) {
                 planner_.Rollback(mark_);
                 planner_.work_.stats = stats_;
-                if (planner_.preview_) planner_.work_.coverage.reset();
                 planner_.work_.trace.resize(trace_size_);
                 planner_.work_.fresh_rejections.resize(rejection_size_);
             }
@@ -238,14 +235,6 @@ public:
         const bool reclaim = constraints_ && constraints_->request_reclaim_locations.contains(*location);
         if (constraints_ && !reclaim && constraints_->protected_locations.contains(*location)) return false;
         capacity_[0] = std::make_unique<CacheEvictionPlan>(Pool(0), store_.Groups());
-        if (using_device_view_) {
-            // The dense view names a copy by its position, which is the id
-            // the rest of the plan already uses.
-            const auto position = layout_ ? layout_->Position(key) : std::nullopt;
-            if (!position) return false;
-            Remove(0, *position);
-            return Preserve(false);
-        }
         const auto c = AddComponent(0, key.group_id, &key, *location, layout_ ? layout_->Position(key) : std::nullopt,
                                     reclaim, candidate->metadata.demoted);
         by_location_[0].TryEmplace(*location, c);
@@ -257,11 +246,9 @@ public:
     // One score-ordered release loop. Candidate enumeration supplies location
     // and metadata only; the score index supplies the order. Each step takes
     // the lowest-scoring point and releases what it alone still occupies.
-    bool FitDevice(std::span<const BlockPlacementDemand> demand, RecoveryIndex::PlacementProtection* protection) {
+    bool FitDevice(std::span<const BlockPlacementDemand> demand) {
         auto cpu_profile = CpuProfile(GdsProfileStage::FitDevice, 0);
         ProfileSpan profile_span{"Planner::FitDevice"};
-        host_exclusions_ = protection ? constraints_ : nullptr;
-        protection_ = protection;
         if (!capacity_[0]) capacity_[0] = std::make_unique<CacheEvictionPlan>(Pool(0), store_.Groups());
         demand_[0].assign(demand.begin(), demand.end());
         if (Fits(0)) return cpu_profile.Return(true);
@@ -331,19 +318,30 @@ public:
         std::vector<RankedCopy> copies;
         copies.reserve(work_.copies.size());
         for (const auto& key : work_.copies) copies.push_back({-Depth(&key), !store_.GroupIsState(key.group_id), &key});
-        std::ranges::sort(copies, [](const RankedCopy& a, const RankedCopy& b) {
-            const auto left = std::tie(a.depth, a.kv, a.key->group_id);
-            const auto right = std::tie(b.depth, b.kv, b.key->group_id);
-            if (left != right) return left < right;
-            const auto& lhs = a.key->content_hash;
-            const auto& rhs = b.key->content_hash;
-            if (lhs != rhs) {
-                // Canonical lowercase hex sorts in the same order as the digest bytes.
-                if (lhs.digest() && rhs.digest()) return *lhs.digest() < *rhs.digest();
-                return lhs.ToString() < rhs.ToString();
-            }
-            return a.key->page_offset < b.key->page_offset;
-        });
+        // Order the small scalar classes first, then compare hashes only
+        // within equal depth/group classes. The final order is unchanged.
+        SortGdsCoordinates(copies,
+                           [](const RankedCopy& copy) { return (std::uint64_t{copy.kv} << 32) | copy.key->group_id; });
+        SortGdsCoordinates(copies,
+                           [](const RankedCopy& copy) { return static_cast<std::uint32_t>(copy.depth) ^ 0x80000000u; });
+        for (std::size_t first = 0; first < copies.size();) {
+            auto end = first + 1;
+            const auto& head = copies[first];
+            while (end < copies.size() && copies[end].depth == head.depth && copies[end].kv == head.kv &&
+                   copies[end].key->group_id == head.key->group_id)
+                ++end;
+            std::ranges::sort(std::span{copies}.subspan(first, end - first),
+                              [](const RankedCopy& a, const RankedCopy& b) {
+                                  const auto& lhs = a.key->content_hash;
+                                  const auto& rhs = b.key->content_hash;
+                                  if (lhs != rhs) {
+                                      if (lhs.digest() && rhs.digest()) return *lhs.digest() < *rhs.digest();
+                                      return lhs.ToString() < rhs.ToString();
+                                  }
+                                  return a.key->page_offset < b.key->page_offset;
+                              });
+            first = end;
+        }
         result->host_copies.reserve(copies.size());
         for (const auto& copy : copies) result->host_copies.push_back(*copy.key);
         if (auto migrated_kept = work_.copies.empty()
@@ -356,8 +354,7 @@ public:
             // actually resident on Host can be kept; a copy being reserved here
             // is not one of them.
             std::erase_if(*migrated_kept, [&](const CacheKey& key) {
-                if (work_.copies.contains(key) || !store_.Groups()[key.group_id].Index().Contains(Pool(1), key))
-                    return true;
+                if (work_.copies.contains(key)) return true;
                 const auto location = store_.LocationOf(Pool(1), key.group_id, key);
                 if (!location) return true;
                 const auto c = ComponentIdAtLocation(1, *location);
@@ -430,8 +427,10 @@ public:
         for (auto c : cleaning_candidates) {
             if (!Offered(1, c)) continue;
             const auto component = CopyInfo(1, c);
-            if (!component.position || coverage->counts.users[1][*component.position] != 1) continue;
-            sizes[coverage->counts.owners[1][*component.position] - 1] += 1.0 / Pool(1).Packing(component.group);
+            if (!component.position) continue;
+            const auto value = coverage->counts[1].At(*component.position);
+            if (value.users != 1) continue;
+            sizes[coverage->units_by_owner.at(value.owners)] += 1.0 / Pool(1).Packing(component.group);
         }
         for (std::size_t u = 0; u < checkpoints_.points.size(); ++u) {
             if (!checkpoints_.baseline[u] || held_[u] || sizes[u] <= 0) continue;
@@ -478,6 +477,8 @@ private:
         std::size_t tier;
         GdsCandidateCatalogue& catalogue;
         std::size_t slots_count;
+        bool coordinate_order{false};
+        bool base_enabled{true};
         GdsCandidateRangeView slots;
         GdsCandidateRangeView positions;
         std::unordered_set<std::size_t> excluded;
@@ -491,7 +492,10 @@ private:
               positions{catalogue.ByPosition(), this, Less} {}
         static bool Less(const void* context, std::size_t a, std::size_t b) {
             const auto& view = *static_cast<const CandidateView*>(context);
-            if (a < view.slots_count && b < view.slots_count) return view.catalogue.Before(a, b);
+            if (a < view.slots_count && b < view.slots_count) {
+                if (view.coordinate_order) return view.catalogue.Find(a)->position < view.catalogue.Find(b)->position;
+                return view.catalogue.Before(a, b);
+            }
             if (a < view.slots_count) return true;
             if (b < view.slots_count) return false;
             return a < b;
@@ -500,7 +504,7 @@ private:
             if (planner.work_.removed[tier].contains(c) || excluded.contains(c)) return false;
             if (c >= slots_count) return c - slots_count < planner.components_[tier].size();
             const auto* info = catalogue.Find(c);
-            return info && info->offered;
+            return base_enabled && info && info->offered;
         }
         void Set(std::size_t c, bool present) {
             const auto copy = planner.CopyInfo(tier, c);
@@ -508,8 +512,18 @@ private:
             if (present && Offered(c))
                 value = {1.0 / planner.Pool(tier).Packing(copy.group), !copy.demoted, 1, c,
                          copy.position ? kNoGdsCandidate : c};
-            slots.Set(c, value);
-            if (copy.position) positions.Set(*copy.position, value);
+            if (c < slots_count) {
+                slots.SetLeaf(catalogue.SlotLeaf(c), value);
+                if (copy.position) positions.SetLeaf(catalogue.PositionLeaf(c), value);
+            } else {
+                slots.Set(c, value);
+                if (copy.position) positions.Set(*copy.position, value);
+            }
+        }
+        void ExcludeAll() {
+            base_enabled = false;
+            slots.Clear();
+            positions.Clear();
         }
         void Exclude(CacheBlockLocation location) {
             if (const auto id = catalogue.Find(location)) {
@@ -550,11 +564,9 @@ private:
         // Per point: its route's flags and whether it counts towards coverage.
         std::vector<RouteState> routes;
         std::vector<bool> active;
-        std::array<DropIntervals, 2> intervals;
-        std::vector<std::array<std::vector<RecoveryInterval>, 2>> paths;
-        std::array<std::vector<std::size_t>, 2> component_at;
+        std::array<GdsDropCoverage, 2> intervals;
+        std::vector<std::shared_ptr<const GdsCoveragePaths>> paths;
         std::unordered_set<std::size_t> copies;
-        std::vector<std::uint8_t> eligible;
         std::vector<DropRelief> relief;
         std::vector<std::vector<std::size_t>> children;
         std::vector<std::size_t> nearest;
@@ -566,6 +578,7 @@ private:
         std::set<std::size_t, CandidateIdLess> unowned;
         std::unique_ptr<GdsCandidateFrontier> catalogue_unowned;
         bool unowned_queued{false};
+        bool unowned_dirty{false};
         bool logical_ready;
         bool host_positions_ready{false};
         std::unordered_set<std::size_t> dirty;
@@ -593,8 +606,6 @@ private:
     };
 
     DropRelief PageRelief(const DropIndex& index, std::size_t pos) const {
-        if (index.tier == 0 && !index.eligible.empty())
-            return {static_cast<double>(index.eligible[pos]), index.eligible[pos]};
         DropRelief result;
         const auto tier = index.tier;
         const auto c = ComponentIdAt(index, tier, pos);
@@ -614,17 +625,8 @@ private:
         if (candidate_views_[tier]) {
             const auto value = candidate_views_[tier]->positions.Query(first, end);
             DropRelief result{value.blocks, value.ordinary};
-            if (tier == 1)
-                for (auto pos : index.copies)
-                    if (pos >= first && pos < end) {
-                        result.blocks += 1.0 / Pool(1).Packing(layout_->KeyAt(pos).group_id);
-                        ++result.ordinary;
-                    }
+            if (tier == 1) result += copy_relief_->Query(first, end);
             return result;
-        }
-        if (index.tier == 0 && !index.eligible.empty()) {
-            const auto n = std::count(index.eligible.begin() + first, index.eligible.begin() + end, 1);
-            return {static_cast<double>(n), n};
         }
         DropRelief result;
         for (auto p = first; p < end; ++p) result += PageRelief(index, p);
@@ -652,42 +654,23 @@ private:
         ProfileSpan span{tier == 0 ? "Planner::BuildDropIndex(Device)" : "Planner::BuildDropIndex(Host)"};
         EnsureLayout();
         if (!capacity_[0]) GatherCandidates(0, nullptr);
+        if (tier == 1 && !copy_relief_) {
+            std::vector<GdsCopyRelief::Entry> copies;
+            copies.reserve(work_.copies.size());
+            for (const auto& key : work_.copies)
+                if (const auto position = layout_->Position(key))
+                    copies.push_back({*position, 1.0 / Pool(1).Packing(key.group_id)});
+            copy_relief_.emplace(layout_->Size(), std::move(copies));
+        }
         auto index = std::make_unique<DropIndex>(this, tier, checkpoints_.points.size());
         for (const auto& group : store_.Groups())
             index->fractional_packing |= !std::has_single_bit(static_cast<unsigned>(Pool(tier).Packing(group.Id())));
-        if (candidate_views_[0]) {
-            // The persistent directory already indexes current qualification and position.
-        } else if (UsingDeviceView()) {
-            ProfileSpan eligible_span{"DropIndex::Eligible"};
-            auto cpu_subprofile = CpuProfile(GdsProfileStage::DropIndexEligible, static_cast<int>(tier));
-            index->eligible.resize(device_pages_.size());
-            // A protected location is no victim; without any, the page map's
-            // owner count alone settles the whole bitmap.
-            const auto* protected_locations = constraints_ && !constraints_->protected_locations.empty()
-                                                  ? &constraints_->protected_locations
-                                                  : nullptr;
-            for (std::size_t pos = 0; pos < device_pages_.size(); ++pos) {
-                const auto* page = device_pages_[pos];
-                bool eligible = page != nullptr && page->unique() && !work_.removed[0].contains(pos);
-                if (eligible && protected_locations != nullptr)
-                    eligible = !protected_locations->contains((*page)->Location());
-                index->eligible[pos] = eligible;
-            }
-            // A drop selected on either tier releases the point's Host copies
-            // too, so the Host position map is still built.
-        } else {
-            for (std::size_t t = 0; t < 2; ++t) {
-                if (t == 1) continue;
-                auto& ids = index->component_at[t];
-                ids.assign(layout_->Size(), DropIndex::missing);
-                for (std::size_t c = 0; c < components_[t].size(); ++c)
-                    if (const auto p = components_[t][c].position; p && !work_.removed[t].contains(c)) ids[*p] = c;
-            }
-        }
         if (host_candidates_ready_) PrepareHostPositions(*index);
         for (const auto& key : work_.copies)
             if (const auto pos = layout_->Position(key)) index->copies.insert(*pos);
-        std::array<std::vector<DropIntervals::Endpoint>, 2> endpoints;
+        const auto coverage = Cover();
+        for (std::size_t t = 0; t < 2; ++t)
+            index->intervals[t].Bind(coverage->counts[t], coverage->owners, coverage->units_by_owner);
         std::vector<std::size_t> lineage;
         {
             ProfileSpan authoring_span{"DropIndex::Authoring"};
@@ -699,24 +682,14 @@ private:
                     lineage.push_back(u);
                 else
                     index->children[it->second].push_back(u);
-                const auto& route = Route(checkpoints_.points[u].hash);
-                index->routes[u] = RouteState::Of(route);
-                index->active[u] = CountsTowardsCoverage(u);
-                if (!index->active[u]) continue;
-                for (std::size_t t = 0; t < 2; ++t) {
-                    auto& paths = index->paths[u][t];
-                    paths = layout_->Intervals(t ? route.host_paths : route.device_paths);
-                    for (auto r : paths) {
-                        endpoints[t].push_back({r.first, u + 1, 1});
-                        endpoints[t].push_back({r.past_end, u + 1, -1});
-                    }
-                }
+                index->routes[u] = coverage->routes[u];
+                index->active[u] = coverage->active[u];
+                index->paths[u] = coverage->paths[u];
             }
         }
-        for (std::size_t t = 0; t < 2; ++t)
-            index->intervals[t].Build(
-                endpoints[t], layout_->Size(), [&](auto first, auto end) { return RangeRelief(*index, t, first, end); },
-                [&](auto u, auto value) { index->relief[u] += value; });
+        index->intervals[tier].Initialize(
+            layout_->Size(), [&](auto first, auto end) { return RangeRelief(*index, tier, first, end); },
+            [&](auto u, auto value) { index->relief[u] += value; });
         if (tier == 0) InitializeUnowned(*index);
         for (std::size_t i = 0; i < lineage.size(); ++i) {
             const auto parent = lineage[i];
@@ -739,7 +712,7 @@ private:
     double FractionalBlocks(DropIndex& index, std::size_t u) const {
         std::vector<std::size_t> physical, copies;
         const auto t = index.tier;
-        for (auto range : index.paths[u][t]) {
+        for (auto range : (*index.paths[u])[t]) {
             index.intervals[t].Exclusive(range, u + 1, [&](auto first, auto end) {
                 for (auto p = first; p < end; ++p) {
                     const auto c = ComponentIdAt(index, t, p);
@@ -773,18 +746,11 @@ private:
     void PrepareHostPositions(DropIndex& index) {
         if (index.host_positions_ready || !store_.HostPool()) return;
         EnsureHostCandidates();
-        if (candidate_views_[1]) {
-            index.host_positions_ready = true;
-            return;
-        }
-        auto& ids = index.component_at[1];
-        ids.assign(layout_->Size(), DropIndex::missing);
-        for (std::size_t c = 0; c < components_[1].size(); ++c)
-            if (const auto pos = components_[1][c].position; pos && !work_.removed[1].contains(c)) ids[*pos] = c;
         index.host_positions_ready = true;
     }
 
     void QueueUnowned(DropIndex& index) {
+        index.unowned_dirty = false;
         const bool any =
             index.catalogue_unowned ? index.catalogue_unowned->First().has_value() : !index.unowned.empty();
         const auto id = index.batches.size() * 2;
@@ -803,7 +769,7 @@ private:
             index.unowned.insert(c);
         else
             index.unowned.erase(c);
-        QueueUnowned(index);
+        index.unowned_dirty = true;
     }
     std::optional<std::size_t> FirstUnowned(DropIndex& index) const {
         if (index.catalogue_unowned) return index.catalogue_unowned->First();
@@ -811,16 +777,15 @@ private:
     }
     void InitializeUnowned(DropIndex& index) {
         if (auto* view = candidate_views_[0].get()) {
-            index.catalogue_unowned =
-                std::make_unique<GdsCandidateFrontier>(view->positions, view->slots, view, CandidateView::Less);
+            index.catalogue_unowned = std::make_unique<GdsCandidateFrontier>(
+                view->positions, view->slots, view, CandidateView::Less, view->coordinate_order);
             index.intervals[0].Unowned({0, layout_->Size()},
                                        [&](auto first, auto end) { index.catalogue_unowned->Add(first, end); });
             QueueUnowned(index);
             return;
         }
-        if (!UsingDeviceView())
-            for (std::size_t c = 0; c < components_[0].size(); ++c)
-                if (!components_[0][c].position && !work_.removed[0].contains(c)) SetUnowned(index, c, true);
+        for (std::size_t c = 0; c < components_[0].size(); ++c)
+            if (!components_[0][c].position && !work_.removed[0].contains(c)) SetUnowned(index, c, true);
         index.intervals[0].Unowned({0, layout_->Size()}, [&](auto first, auto end) {
             for (auto pos = first; pos < end; ++pos) {
                 const auto c = ComponentIdAt(index, 0, pos);
@@ -830,6 +795,7 @@ private:
     }
 
     void MarkDeviceBatchOwner(DropIndex& index, std::size_t pos) {
+        if (ComponentIdAt(index, 0, pos) == DropIndex::missing) return;
         const auto& run = index.intervals[0].At(pos);
         if (run.users == 1) index.dirty.insert(run.owners - 1);
     }
@@ -849,7 +815,7 @@ private:
         std::vector<RecoveryIndex::View::Change> removals;
         for (std::size_t tier = 0; tier < 2; ++tier) {
             if (tier == 1 && !store_.HostPool()) continue;
-            for (const auto range : index.paths[u][tier])
+            for (const auto range : (*index.paths[u])[tier])
                 index.intervals[tier].Exclusive(range, u + 1, [&](auto first, auto end) {
                     for (auto pos = first; pos < end; ++pos)
                         if (ComponentIdAt(index, tier, pos) != DropIndex::missing)
@@ -897,13 +863,12 @@ private:
         }
         if (!index.active[u] || work_.dropped.contains(u)) return;
         std::array<std::array<std::vector<std::size_t>, 4>, 2> classes;
-        for (const auto range : index.paths[u][0])
+        for (const auto range : (*index.paths[u])[0])
             index.intervals[0].Exclusive(range, u + 1, [&](auto first, auto end) {
                 for (auto pos = first; pos < end; ++pos) {
                     const auto c = ComponentIdAt(index, 0, pos);
                     if (c == DropIndex::missing || work_.removed[0].contains(c)) continue;
                     const auto copy = CopyInfo(0, c);
-                    if (protection_ && copy.key && protection_->Required(*copy.key)) continue;
                     const auto kind = work_.view.HasLowerCopy(layout_->KeyAt(pos)) ? DeviceBatchKind::kBacked
                                                                                    : DeviceBatchKind::kOther;
                     const auto klass = static_cast<std::size_t>(copy.demoted) * 2 +
@@ -951,6 +916,7 @@ private:
         index.changed_routes.clear();
         for (auto u : index.dirty) RefreshRank(index, u);
         index.dirty.clear();
+        if (index.tier == 0 && index.unowned_dirty) QueueUnowned(index);
     }
 
     // Whether a key stays readable without its Device copy: a resident Host or
@@ -994,14 +960,17 @@ private:
         std::vector<RecoveryIndex::View::Change> changes;
         // Fits truncates the deterministic batch; it does not define its price.
         const auto& batch = index.batches[u][static_cast<std::size_t>(kind)];
-        for (auto pos : batch.pages) {
-            if (Fits(0)) break;
-            const auto c = ComponentIdAt(index, 0, pos);
-            if (c == DropIndex::missing || work_.removed[0].contains(c)) continue;
-            const auto copy = CopyInfo(0, c);
-            if (protection_ && copy.key && protection_->Required(*copy.key)) continue;
-            if (auto change = RecordRemoval(0, c)) changes.push_back(*change);
-        }
+        std::size_t next = 0;
+        changes.reserve(batch.pages.size());
+        capacity_[0]->SelectUntilFits(demand_[0], [&] {
+            while (next < batch.pages.size()) {
+                const auto c = ComponentIdAt(index, 0, batch.pages[next++]);
+                if (c == DropIndex::missing) continue;
+                if (auto change = RecordRemoval(0, c)) changes.push_back(*change);
+                return true;
+            }
+            return false;
+        });
         if (changes.empty()) return false;
         ApplyChanges(changes);
         index.changed_routes.insert(u);
@@ -1096,48 +1065,6 @@ private:
             }
             return;
         }
-        constexpr auto kNoComponent = std::numeric_limits<std::uint32_t>::max();
-        const auto& pool = Pool(0);
-        std::pmr::monotonic_buffer_resource scratch;
-        std::vector<std::uint32_t> at(layout_ ? layout_->Size() : 0, kNoComponent);
-        FlatHashMap<CacheBlockLocation, std::uint32_t> unplaced{&scratch};
-        if (!UsingDeviceView()) {
-            for (std::size_t c = 0; c < components_[0].size(); ++c) {
-                const auto& component = components_[0][c];
-                if (component.position)
-                    at[*component.position] = static_cast<std::uint32_t>(c);
-                else
-                    unplaced.TryEmplace(component.location, static_cast<std::uint32_t>(c));
-            }
-        }
-        const CacheEvictionCandidates::LocationSet empty{&scratch};
-        CacheEvictionCandidates candidates{store_.Groups(), pool, CheckpointAging{}};
-        while (auto c = candidates.Next(constraints_ ? std::span{constraints_->request_reclaim_candidates}
-                                                     : std::span<const CacheEvictionCandidates::Candidate>{},
-                                        constraints_ ? constraints_->protected_locations : empty,
-                                        constraints_ ? constraints_->request_reclaim_locations : empty,
-                                        [](CacheBlockLocation) { return false; })) {
-            auto component = kNoComponent;
-            const auto key = store_.Groups()[c->group_id].Index().KeyOf(pool, c->location);
-            if (UsingDeviceView()) {
-                // The position names the copy; a position without a resident
-                // page is not in the census.
-                const auto position = key && layout_ ? layout_->Position(*key) : std::nullopt;
-                if (position && *position < device_pages_.size() && device_pages_[*position] != nullptr)
-                    component = static_cast<std::uint32_t>(*position);
-                if (component != kNoComponent && !visit(component)) return;
-                continue;
-            }
-            const auto position = key && layout_ ? layout_->Position(*key) : std::nullopt;
-            if (position && *position < at.size()) {
-                component = at[*position];
-            } else if (const auto* found = unplaced.Find(c->location)) {
-                // A component the layout does not place, which is every one of
-                // them for a preview plan.
-                component = *found;
-            }
-            if (component != kNoComponent && !visit(component)) return;
-        }
     }
 
     // A page no point owns alone still frees a block once every route that
@@ -1204,33 +1131,29 @@ private:
     template <typename OnExclusiveLoss>
     void AdjustDropPath(DropIndex& index, std::size_t tier, std::size_t u, RecoveryInterval range, int delta,
                         OnExclusiveLoss on_loss) {
-        index.intervals[tier].Adjust(
-            range, u + 1, delta, [&](auto first, auto end) { return SplitRelief(index, tier, first, end); },
-            [&](auto first, auto end, DropIntervals::Run& run) {
-                if (run.users == 1 && tier == index.tier) {
-                    index.relief[run.owners - 1] -= run.relief;
-                    index.dirty.insert(run.owners - 1);
+        index.intervals[tier].Adjust(range, u + 1, delta, [&](auto first, auto end, auto before, auto after) {
+            const auto relief = SplitRelief(index, tier, first, end);
+            if (before.users == 1 && tier == index.tier) {
+                index.relief[before.owners - 1] -= relief;
+                index.dirty.insert(before.owners - 1);
+            }
+            if (after.users == 1 && tier == index.tier) {
+                index.relief[after.owners - 1] += relief;
+                index.dirty.insert(after.owners - 1);
+            }
+            if (tier == 0 && index.tier == 0 && index.catalogue_unowned) {
+                if (before.users == 0 && after.users != 0)
+                    index.catalogue_unowned->Remove(first, end);
+                else if (before.users != 0 && after.users == 0)
+                    index.catalogue_unowned->Add(first, end);
+                index.unowned_dirty = true;
+            } else if (tier == 0 && index.tier == 0)
+                for (auto pos = first; pos < end; ++pos) {
+                    const auto c = ComponentIdAt(index, 0, pos);
+                    if (c != DropIndex::missing) SetUnowned(index, c, after.users == 0);
                 }
-                const auto before_users = run.users;
-                run.users += delta;
-                run.owners ^= u + 1;
-                if (run.users == 1 && tier == index.tier) {
-                    index.relief[run.owners - 1] += run.relief;
-                    index.dirty.insert(run.owners - 1);
-                }
-                if (tier == 0 && index.tier == 0 && index.catalogue_unowned) {
-                    if (before_users == 0 && run.users != 0)
-                        index.catalogue_unowned->Remove(first, end);
-                    else if (before_users != 0 && run.users == 0)
-                        index.catalogue_unowned->Add(first, end);
-                    QueueUnowned(index);
-                } else if (tier == 0 && index.tier == 0)
-                    for (auto pos = first; pos < end; ++pos) {
-                        const auto c = ComponentIdAt(index, 0, pos);
-                        if (c != DropIndex::missing) SetUnowned(index, c, run.users == 0);
-                    }
-                if (run.users == 0) on_loss(first, end, run);
-            });
+            if (after.users == 0) on_loss(first, end, after);
+        });
     }
 
     void RefreshDropRoute(DropIndex& index, std::size_t u) {
@@ -1242,21 +1165,17 @@ private:
         if (state == index.routes[u] && active == was_active && !index.changed_routes.contains(u)) return;
         const bool fallback_changed = was_active != active || index.routes[u].available != state.available ||
                                       index.routes[u].load_read_cost != state.load_read_cost;
+        const auto updated = CoveragePaths(u, route, active);
         for (std::size_t t = 0; t < 2; ++t) {
-            auto& previous = index.paths[u][t];
+            const auto& previous = (*index.paths[u])[t];
+            const auto& next = (*updated)[t];
             const auto keep = [](auto, auto, auto&) {};
-            // A dropped point keeps its last intervals but stops counting, so
-            // the stored set is the difference to remove, never the new one.
-            if (!was_active) previous.clear();
-            auto updated = active ? layout_->Intervals(t ? route.host_paths : route.device_paths)
-                                  : std::vector<RecoveryInterval>{};
-            if (updated == previous) continue;
-            Difference(previous, updated,
+            Difference(previous, next,
                        [&](auto first, auto end) { AdjustDropPath(index, t, u, {first, end}, -1, keep); });
-            Difference(updated, previous,
+            Difference(next, previous,
                        [&](auto first, auto end) { AdjustDropPath(index, t, u, {first, end}, 1, keep); });
-            previous = std::move(updated);
         }
+        index.paths[u] = updated;
         index.active[u] = active;
         index.routes[u] = state;
         if (fallback_changed) MarkFallbackUsers(index, u);
@@ -1270,19 +1189,6 @@ private:
             index.range_totals.erase(pos / DropIndex::relief_block_size);
         const auto& key = layout_->KeyAt(pos);
         auto c = ComponentIdAt(index, tier, pos);
-        if (tier == 0 && UsingDeviceView() && index.eligible[pos]) {
-            // The position is the copy: nothing to materialize.
-            c = pos;
-            index.eligible[pos] = 0;
-        }
-        if (tier == 1 && host_exclusions_ && c == DropIndex::missing) {
-            const auto location = store_.LocationOf(Pool(1), key.group_id, key);
-            if (location && CanRemoveHost(key, *location)) {
-                const auto [id, added] = by_location_[1].TryEmplace(*location, components_[1].size());
-                if (added) AddComponent(1, key.group_id, &key, *location, pos, false, false);
-                c = *id;
-            }
-        }
         if (c != DropIndex::missing)
             if (auto change = RecordRemoval(tier, c)) changes.push_back(*change);
         // Drop detaches its index while removing pages. Refresh its frontier
@@ -1298,10 +1204,9 @@ private:
         auto cpu_profile = CpuProfile(GdsProfileStage::ReleaseDroppedPoint, static_cast<int>(index.tier));
         std::vector<RecoveryIndex::View::Change> changes;
         for (std::size_t t = 0; t < 2; ++t) {
-            for (auto range : index.paths[u][t])
+            for (auto range : (*index.paths[u])[t])
                 AdjustDropPath(index, t, u, range, -1, [&](auto first, auto end, auto& run) {
                     for (auto pos = first; pos < end; ++pos) ReleaseDropPage(index, t, pos, changes);
-                    run.relief = {};
                 });
             // The point's own State can also have an unused second copy.
             for (const auto& group : store_.Groups()) {
@@ -1309,16 +1214,16 @@ private:
                 const CacheKey key{.group_id = group.Id(), .content_hash = checkpoints_.points[u].hash};
                 const auto pos = layout_->Position(key);
                 if (!pos) continue;
-                auto& run = index.intervals[t].At(*pos);
+                const auto run = index.intervals[t].At(*pos);
                 const auto lost = t == index.tier ? PageRelief(index, *pos) : DropRelief{};
                 ReleaseDropPage(index, t, *pos, changes);
-                run.relief -= lost;
                 if (run.users == 1 && lost.blocks) {
                     index.relief[run.owners - 1] -= lost;
                     index.dirty.insert(run.owners - 1);
                 }
             }
         }
+        index.paths[u] = std::make_shared<const GdsCoveragePaths>();
         index.active[u] = false;
         index.dirty.insert(u);
         MarkFallbackUsers(index, u);
@@ -1344,22 +1249,14 @@ private:
         // Every Host location in a preview came from a published canonical lookup.
         // If their distinct count covers the entire Host index, it has no eligible victim.
         const bool host_fully_protected = tier == 1 && preview_ && preview_->NumProtectedHostLocations() == entries;
-        if (tier == 1 && (host_exclusions_ || host_fully_protected)) {
-            for (std::size_t u = 0; u < checkpoints_.points.size(); ++u) {
-                for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-                    if (!store_.GroupIsState(g)) continue;
-                    const CacheKey key{.group_id = static_cast<std::uint32_t>(g),
-                                       .content_hash = checkpoints_.points[u].hash};
-                    const auto location = store_.LocationOf(pool, g, key);
-                    if (location && (host_fully_protected || !CanRemoveHost(key, *location))) held_[u] = true;
-                }
-            }
-            return;
+        if (host_fully_protected) {
+            GatherHostCandidates(nullptr);
+            candidate_views_[1]->ExcludeAll();
         }
         components_[tier].reserve(tier == 0 && constraints ? constraints->request_reclaim_candidates.size() : 0);
         if (tier == 0)
             GatherDeviceCandidates(constraints);
-        else
+        else if (!host_fully_protected)
             GatherHostCandidates(constraints);
         for (std::size_t u = 0; u < checkpoints_.points.size(); ++u) {
             for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
@@ -1389,22 +1286,6 @@ private:
     // Device candidates retain each group's prefix-index insertion order.
     // Ordinary entries are borrowed from the persistent catalogue; only
     // request releases need additional plan-local components.
-    // The page map, when a page's owner count alone decides eligibility: no
-    // entry is demoted and none was left suspended by an earlier traversal,
-    // so a unique page is exactly one an epoch walk would offer, at a layout
-    // position the map already knows. Other layouts use the incremental catalogue.
-    std::span<const CacheBlockRef* const> DevicePagesOfferedByOwnerCount() const {
-        if (!layout_ || preview_) return {};
-        for (const auto& group : store_.Groups())
-            // A suspended entry left the eviction order, so the order holds
-            // one node per entry exactly when none is suspended.
-            if (static_cast<std::size_t>(group.Index().NumEntries(Pool(0))) !=
-                group.Index().PotentiallyEvictableEntries(Pool(0)))
-                return {};
-        // Rejects a demoted entry or session, which only the walk ranks.
-        return store_.RecoveryDependencies().IndexedDevicePages();
-    }
-
     void GatherDeviceCandidates(const AdmissionCandidateConstraints* constraints) {
         auto cpu_profile = CpuProfile(GdsProfileStage::GatherDeviceCandidates, 0);
         const auto& pool = Pool(0);
@@ -1413,20 +1294,14 @@ private:
         // Those keep the ordered census, which enumerates them itself.
         const bool reclaim = constraints != nullptr && (!constraints->request_reclaim_candidates.empty() ||
                                                         !constraints->request_reclaim_locations.empty());
-        if (!reclaim && !preview_) {
-            const auto pages = DevicePagesOfferedByOwnerCount();
-            const auto groups_at = store_.RecoveryDependencies().IndexedDeviceGroups();
-            if (!pages.empty() && !groups_at.empty()) {
-                // The census is the view: nothing is materialized per copy.
-                using_device_view_ = true;
-                device_pages_ = pages;
-                device_groups_ = groups_at;
-                return;
-            }
-        }
         EnsureLayout();
         auto& catalogue = store_.RecoveryDependencies().CandidateCatalogue(CacheTier::kDevice);
         candidate_views_[0] = std::make_unique<CandidateView>(*this, 0, catalogue);
+        bool coordinate_order = !reclaim && !preview_ && catalogue.CoordinateOrderEligible();
+        for (const auto& group : store_.Groups())
+            coordinate_order &= static_cast<std::size_t>(group.Index().NumEntries(pool)) ==
+                                group.Index().PotentiallyEvictableEntries(pool);
+        candidate_views_[0]->coordinate_order = coordinate_order;
         if (constraints) {
             constraints->protected_locations.ForEach([&](auto location) { candidate_views_[0]->Exclude(location); });
             constraints->request_reclaim_locations.ForEach(
@@ -1465,14 +1340,7 @@ private:
                 [&](auto location) { candidate_views_[1]->Exclude(location); });
     }
 
-    bool CanRemoveHost(const CacheKey& key, CacheBlockLocation location) const {
-        return !host_exclusions_->host_protected_locations.contains(location) &&
-               store_.Groups()[key.group_id].Index().UnpinnedCandidateAt(Pool(1), location).has_value();
-    }
-    // The component's key: the layout holds it at `position`, unless the
-    // component was admitted without one.
-    // One census copy, whichever representation holds it: a position in the
-    // dense view, or a Component otherwise.
+    // One catalogue entry or request-local reclaim alias.
     struct DeviceCopy {
         std::uint32_t group;
         CacheBlockLocation location;
@@ -1481,7 +1349,6 @@ private:
         bool request_reclaim;
         bool demoted;
     };
-    bool UsingDeviceView() const { return using_device_view_; }
     std::size_t CandidateCount(std::size_t tier) const {
         return candidate_views_[tier] ? candidate_views_[tier]->slots_count + components_[tier].size()
                                       : components_[tier].size();
@@ -1501,17 +1368,9 @@ private:
     // accept; DropIndex::missing when the plan may not release it.
     std::size_t ComponentIdAt(const DropIndex& index, std::size_t tier, std::size_t position) const {
         if (candidate_views_[tier]) return candidate_views_[tier]->At(position);
-        if (tier == 0 && using_device_view_) return index.eligible[position] != 0 ? position : DropIndex::missing;
-        if (index.component_at[tier].empty()) return DropIndex::missing;
-        return index.component_at[tier][position];
+        return DropIndex::missing;
     }
-    std::uint32_t DeviceGroupAt(std::size_t position) const { return device_groups_[position]; }
     DeviceCopy CopyInfo(std::size_t tier, std::size_t c) const {
-        if (tier == 0 && using_device_view_) {
-            FatalCheck(c < device_pages_.size() && device_pages_[c] != nullptr, "a view copy names a resident page");
-            const auto& key = layout_->KeyAt(c);
-            return {key.group_id, (*device_pages_[c])->Location(), &key, c, false, false};
-        }
         if (const auto* view = candidate_views_[tier].get()) {
             if (c < view->slots_count) {
                 const auto* info = view->catalogue.Find(c);
@@ -1563,15 +1422,28 @@ private:
     void RecordUndo(Undo change) {
         if (!trials_.empty()) undo_.push_back(std::move(change));
     }
+    void RecordRemovalUndo(std::size_t tier, std::size_t component) {
+        if (trials_.empty()) return;
+        if (undo_.size() > trials_.back()) {
+            auto* batch = std::get_if<RemovalUndo>(&undo_.back());
+            if (batch && batch->tier == tier) {
+                batch->components.push_back(component);
+                return;
+            }
+        }
+        undo_.push_back(RemovalUndo{tier, {component}});
+    }
     void Rollback(std::size_t mark) {
         auto cpu_profile = CpuProfile(GdsProfileStage::Rollback, -1);
         while (undo_.size() > mark) {
             const auto& change = undo_.back();
             if (const auto* removal = std::get_if<RemovalUndo>(&change)) {
-                const auto copy = CopyInfo(removal->tier, removal->component);
-                work_.removed[removal->tier].erase(removal->component);
-                UpdateDropComponent(removal->tier, removal->component, true);
-                capacity_[removal->tier]->Restore(copy.group, copy.location);
+                for (auto it = removal->components.rbegin(); it != removal->components.rend(); ++it) {
+                    const auto copy = CopyInfo(removal->tier, *it);
+                    work_.removed[removal->tier].erase(*it);
+                    UpdateDropComponent(removal->tier, *it, true);
+                    capacity_[removal->tier]->Restore(copy.group, copy.location);
+                }
             } else if (const auto* copy = std::get_if<CopyUndo>(&change)) {
                 if (copy->added)
                     work_.copies.erase(copy->key);
@@ -1601,21 +1473,6 @@ private:
         for (auto c : work_.removed[0]) {
             const auto copy = CopyInfo(0, c);
             capacity.Remove(copy.group, copy.location);
-        }
-        if (UsingDeviceView()) {
-            std::size_t next = 0;
-            return capacity.SelectUntilFits(demand_[0], [&] {
-                while (next < device_pages_.size()) {
-                    const auto position = next++;
-                    const auto* page = device_pages_[position];
-                    if (page == nullptr || !page->unique() || work_.removed[0].contains(position)) continue;
-                    const auto location = (*page)->Location();
-                    if (constraints_ && constraints_->protected_locations.contains(location)) continue;
-                    capacity.Remove(device_groups_[position], location);
-                    return true;
-                }
-                return false;
-            });
         }
         if (auto* view = candidate_views_[0].get()) {
             auto available = view->slots;
@@ -1710,10 +1567,8 @@ private:
         for (auto& index : drop_indices_)
             if (index) index->changed_routes.insert(unit);
     }
-    void UpdateDropWeight(DropIndex& index, std::size_t pos, DropRelief delta) {
+    void UpdateDropWeight(DropIndex& index, std::size_t pos, DropRelief delta, GdsDropCoverage::Run run) {
         if (!index.range_totals.empty()) index.range_totals.erase(pos / DropIndex::relief_block_size);
-        auto& run = index.intervals[index.tier].At(pos);
-        run.relief += delta;
         if (run.users == 1) {
             index.relief[run.owners - 1] += delta;
             index.dirty.insert(run.owners - 1);
@@ -1722,35 +1577,25 @@ private:
     void UpdateDropComponent(std::size_t tier, std::size_t c, bool present) {
         const auto component = CopyInfo(tier, c);
         if (candidate_views_[tier]) candidate_views_[tier]->Set(c, present);
-        if (tier == 0 && drop_indices_[0]) {
-            auto& index = *drop_indices_[0];
-            const bool unowned = !component.position || index.intervals[0].At(*component.position).users == 0;
-            SetUnowned(index, c, present && unowned);
-        }
+        if (tier == 0 && drop_indices_[0] && !component.position) SetUnowned(*drop_indices_[0], c, present);
         if (tier == 1 && work_.coverage && work_.coverage->catalogue_free_host && component.position)
             work_.coverage->catalogue_free_host->Refresh(*component.position);
-        if (tier == 1 && work_.coverage && work_.coverage->free_host) {
-            auto& free = *work_.coverage->free_host;
-            if (component.position) free.at_position[*component.position] = c;
-            if (present && (!component.position || work_.coverage->counts.users[1][*component.position] == 0))
-                free.available.insert(c);
-            else
-                free.available.erase(c);
-        }
         if (!component.position) return;
         for (auto& index : drop_indices_) {
-            if (!index) continue;
+            if (!index || tier != index->tier) continue;
             const auto pos = *component.position;
-            if (!index->component_at[tier].empty()) index->component_at[tier][pos] = c;
-            if (tier != index->tier) continue;
+            const auto run = index->intervals[tier].At(pos);
+            if (tier == 0 && run.users == 0) SetUnowned(*index, c, present);
             const auto sign = present ? 1 : -1;
-            if (index->tier == 0 && !index->eligible.empty()) index->eligible[pos] = present;
             UpdateDropWeight(
                 *index, pos,
-                {static_cast<double>(sign) / Pool(tier).Packing(component.group), component.demoted ? 0 : sign});
+                {static_cast<double>(sign) / Pool(tier).Packing(component.group), component.demoted ? 0 : sign}, run);
         }
     }
     void UpdateDropCopy(const CacheKey& key, bool present) {
+        if (copy_relief_)
+            if (const auto position = layout_->Position(key))
+                copy_relief_->Adjust(*position, 1.0 / Pool(1).Packing(key.group_id), present ? 1 : -1);
         if (!drop_indices_[0] && !drop_indices_[1]) return;
         const auto pos = layout_->Position(key);
         if (!pos) return;
@@ -1764,7 +1609,8 @@ private:
                 index->copies.erase(*pos);
             if (index->tier == 1) {
                 const auto sign = present ? 1 : -1;
-                UpdateDropWeight(*index, *pos, {static_cast<double>(sign) / Pool(1).Packing(key.group_id), sign});
+                UpdateDropWeight(*index, *pos, {static_cast<double>(sign) / Pool(1).Packing(key.group_id), sign},
+                                 index->intervals[1].At(*pos));
             }
         }
     }
@@ -1780,10 +1626,6 @@ private:
                 MarkDropRoute(it->second);
                 RecordUndo(RouteUndo{it->second});
             }
-        if (preview_) {
-            work_.coverage.reset();
-            work_.dirty_routes.clear();
-        }
         return changed;
     }
     std::optional<RecoveryIndex::View::Change> RecordRemoval(std::size_t tier, std::size_t c) {
@@ -1792,7 +1634,7 @@ private:
         UpdateDropComponent(tier, c, false);
         const auto copy = CopyInfo(tier, c);
         capacity_[tier]->Remove(copy.group, copy.location);
-        RecordUndo(RemovalUndo{tier, c});
+        RecordRemovalUndo(tier, c);
         if (copy.key != nullptr)
             return RecoveryIndex::View::Change{*copy.key, tier == 0 ? CacheTier::kDevice : CacheTier::kHost, false};
         return std::nullopt;
@@ -1861,105 +1703,80 @@ private:
     }
     void ChangeCoverage(Coverage& coverage, std::size_t unit, std::size_t tier,
                         std::span<const RecoveryInterval> before, std::span<const RecoveryInterval> after, int delta) {
-        auto& counts = coverage.counts;
+        auto& counts = coverage.counts[tier];
         Difference(before, after, [&](auto first, auto end) {
-            for (auto p = first; p < end; ++p) {
-                auto& users = counts.users[tier][p];
-                users += delta;
-                counts.owners[tier][p] ^= unit + 1;
-                if (tier == 1 && coverage.catalogue_free_host) {
-                    if (users == 0)
-                        coverage.catalogue_free_host->Add(p, p + 1);
-                    else if (delta == 1 && users == 1)
-                        coverage.catalogue_free_host->Remove(p, p + 1);
-                }
-                if (tier == 1 && coverage.free_host && (users == 0 || (delta == 1 && users == 1))) {
-                    auto& free = *coverage.free_host;
-                    const auto at = free.at_position.find(p);
-                    if (at == free.at_position.end() || work_.removed[1].contains(at->second)) continue;
-                    const auto c = at->second;
-                    if (users == 0)
-                        free.available.insert(c);
-                    else
-                        free.available.erase(c);
-                }
-            }
+            const RecoveryInterval range{first, end};
+            if (tier == 1 && delta == 1 && coverage.catalogue_free_host)
+                for (auto unused : counts.Unowned(range))
+                    coverage.catalogue_free_host->Remove(unused.first, unused.past_end);
+            counts.Adjust(range, coverage.owners[unit], delta);
+            if (tier == 1 && delta == -1 && coverage.catalogue_free_host)
+                for (auto unused : counts.Unowned(range))
+                    coverage.catalogue_free_host->Add(unused.first, unused.past_end);
         });
     }
     bool CountsTowardsCoverage(std::size_t unit) const {
-        // Every physical input of a preview route is already excluded from the
-        // candidate census. Keep its lineage for fallback scoring, but count only
-        // routes that can contribute a victim on their chosen tier.
+        // Preview inputs are protected. Keep their lineage for fallback scoring,
+        // but count only routes that can contribute a victim.
         return checkpoints_.baseline[unit] && !work_.dropped.contains(unit) &&
                !(preview_ && preview_->Holds(checkpoints_.points[unit].hash));
+    }
+    std::shared_ptr<const GdsCoveragePaths> CoveragePaths(std::size_t unit, const RecoveryIndex::Entry& route,
+                                                          bool active) const {
+        static const auto empty = std::make_shared<const GdsCoveragePaths>();
+        if (!active || !route.Available()) return empty;
+        const auto& hash = checkpoints_.points[unit].hash;
+        if (!work_.view.HasRouteOverride(hash)) {
+            const auto base = store_.RecoveryDependencies().CoverageRecord(hash);
+            if (base && base->active) return base->paths;
+        }
+        return std::make_shared<const GdsCoveragePaths>(
+            GdsCoveragePaths{layout_->Intervals(route.device_paths), layout_->Intervals(route.host_paths)});
+    }
+    void RefreshCoverage(Coverage& coverage, std::size_t unit) {
+        const auto& after = Route(checkpoints_.points[unit].hash);
+        const bool active = CountsTowardsCoverage(unit);
+        auto updated = CoveragePaths(unit, after, active);
+        if (coverage.paths[unit] != updated) {
+            const auto& previous = *coverage.paths[unit];
+            for (std::size_t tier = 0; tier < 2; ++tier) {
+                ChangeCoverage(coverage, unit, tier, previous[tier], (*updated)[tier], -1);
+                ChangeCoverage(coverage, unit, tier, (*updated)[tier], previous[tier], 1);
+            }
+        }
+        coverage.paths[unit] = std::move(updated);
+        coverage.routes[unit] = RouteState::Of(after);
+        coverage.active[unit] = active;
     }
     std::shared_ptr<Coverage> Cover() {
         auto cpu_profile = CpuProfile(GdsProfileStage::Cover, -1);
         ProfileSpan profile_span{"Planner::Cover"};
         EnsureLayout();
-        if (work_.coverage && work_.dirty_routes.empty()) return work_.coverage;
-        if (work_.coverage) {
-            auto& next = *work_.coverage;
-            for (auto unit : work_.dirty_routes) {
-                const auto& after = Route(checkpoints_.points[unit].hash);
-                const bool active = CountsTowardsCoverage(unit);
-                for (std::size_t tier = 0; tier < 2; ++tier) {
-                    auto& previous = next.paths[unit][tier];
-                    auto updated = active ? layout_->Intervals(tier ? after.host_paths : after.device_paths)
-                                          : std::vector<RecoveryInterval>{};
-                    if (updated == previous) continue;
-                    ChangeCoverage(next, unit, tier, previous, updated, -1);
-                    ChangeCoverage(next, unit, tier, updated, previous, 1);
-                    previous = std::move(updated);
-                }
-                next.routes[unit] = RouteState::Of(after);
-                next.active[unit] = active;
+        if (!work_.coverage) {
+            const auto snapshot = store_.RecoveryDependencies().CoverageSnapshot();
+            FatalCheck(snapshot.layout == layout_, "a coverage snapshot uses the plan's committed coordinates");
+            auto coverage = std::make_shared<Coverage>();
+            coverage->counts = snapshot.tiers;
+            const auto points = checkpoints_.points.size();
+            coverage->routes.resize(points);
+            coverage->active.resize(points);
+            coverage->paths.reserve(points);
+            coverage->owners.reserve(points);
+            for (std::size_t unit = 0; unit < points; ++unit) {
+                const auto base = store_.RecoveryDependencies().CoverageRecord(checkpoints_.points[unit].hash);
+                coverage->owners.push_back(base ? base->owner : 0);
+                coverage->paths.push_back(base ? base->paths : std::make_shared<const GdsCoveragePaths>());
+                if (base) coverage->units_by_owner.emplace(base->owner, unit);
+                RefreshCoverage(*coverage, unit);
             }
-            work_.dirty_routes.clear();
-            return work_.coverage;
-        }
-        auto coverage = std::make_shared<Coverage>();
-        auto& counts = coverage->counts;
-        auto& result = *coverage;
-        result.routes.reserve(checkpoints_.points.size());
-        result.paths.resize(checkpoints_.points.size());
-        result.active.reserve(checkpoints_.points.size());
-        std::array<std::vector<std::int64_t>, 2> delta{std::vector<std::int64_t>(layout_->Size() + 1),
-                                                       std::vector<std::int64_t>(layout_->Size() + 1)};
-        std::array<std::vector<std::size_t>, 2> owner_delta{std::vector<std::size_t>(layout_->Size() + 1),
-                                                            std::vector<std::size_t>(layout_->Size() + 1)};
-        for (std::size_t unit = 0; unit < checkpoints_.points.size(); ++unit) {
-            auto route = Route(checkpoints_.points[unit].hash);
-            const bool active = CountsTowardsCoverage(unit);
-            if (active)
-                for (std::size_t tier = 0; tier < 2; ++tier) {
-                    auto& paths = result.paths[unit][tier];
-                    paths = layout_->Intervals(tier == 0 ? route.device_paths : route.host_paths);
-                    for (const auto range : paths) {
-                        ++delta[tier][range.first];
-                        --delta[tier][range.past_end];
-                        owner_delta[tier][range.first] ^= unit + 1;
-                        owner_delta[tier][range.past_end] ^= unit + 1;
-                    }
-                }
-            result.routes.push_back(RouteState::Of(route));
-            result.active.push_back(active);
-        }
-        for (std::size_t tier = 0; tier < 2; ++tier) {
-            counts.users[tier].resize(layout_->Size());
-            counts.owners[tier].resize(layout_->Size());
-            std::int64_t users = 0;
-            std::size_t owners = 0;
-            for (std::size_t position = 0; position < layout_->Size(); ++position) {
-                users += delta[tier][position];
-                owners ^= owner_delta[tier][position];
-                counts.users[tier][position] = users;
-                counts.owners[tier][position] = owners;
-            }
+            work_.coverage = std::move(coverage);
+        } else {
+            // Trial destructors mark routes before the source view rolls back;
+            // reconcile only here, after that view has restored its state.
+            for (auto unit : work_.dirty_routes) RefreshCoverage(*work_.coverage, unit);
         }
         work_.dirty_routes.clear();
-        work_.coverage = coverage;
-        return coverage;
+        return work_.coverage;
     }
     bool Preserve(bool allow_copy) {
         auto cpu_profile = CpuProfile(GdsProfileStage::Preserve, -1);
@@ -2023,29 +1840,13 @@ private:
             return false;
         }
         auto coverage = Cover();
-        // Preview trials can discard coverage. Initialize its frontier again
-        // whenever a logical loss or source replacement rebuilds it.
         const auto prepare_frontier = [&] {
-            if (auto* view = candidate_views_[1].get(); view && !coverage->catalogue_free_host) {
-                coverage->catalogue_free_host =
-                    std::make_unique<GdsCandidateFrontier>(view->positions, view->slots, view, CandidateView::Less);
-                std::vector<std::pair<std::size_t, int>> endpoints{{0, 0}, {layout_->Size(), 0}};
-                for (std::size_t u = 0; u < coverage->paths.size(); ++u)
-                    if (coverage->active[u])
-                        for (auto range : coverage->paths[u][1]) {
-                            endpoints.emplace_back(range.first, 1);
-                            endpoints.emplace_back(range.past_end, -1);
-                        }
-                std::ranges::sort(endpoints);
-                std::int64_t users = 0;
-                for (std::size_t i = 0; i < endpoints.size();) {
-                    const auto first = endpoints[i].first;
-                    do {
-                        users += endpoints[i++].second;
-                    } while (i < endpoints.size() && endpoints[i].first == first);
-                    if (i < endpoints.size() && users == 0)
-                        coverage->catalogue_free_host->Add(first, endpoints[i].first);
-                }
+            auto* view = candidate_views_[1].get();
+            if (!coverage->catalogue_free_host) {
+                coverage->catalogue_free_host = std::make_unique<GdsCandidateFrontier>(
+                    view->positions, view->slots, view, CandidateView::Less, false);
+                for (auto unused : coverage->counts[1].Unowned({0, layout_->Size()}))
+                    coverage->catalogue_free_host->Add(unused.first, unused.past_end);
             }
         };
         // A copy unused by the selected legal routes is a placement victim,
@@ -2053,29 +1854,15 @@ private:
         std::vector<RecoveryIndex::View::Change> changes;
         for (;;) {
             prepare_frontier();
-            if (coverage->catalogue_free_host) {
-                while (auto c = coverage->catalogue_free_host->First()) {
-                    if (auto change = RecordRemoval(1, *c)) changes.push_back(*change);
-                    if (Fits(1)) break;
-                }
-            } else {
-                if (!coverage->free_host) {
-                    auto& free = coverage->free_host.emplace();
-                    free.at_position.reserve(components_[1].size());
-                    for (std::size_t c = 0; c < components_[1].size(); ++c) {
-                        const auto p = components_[1][c].position;
-                        if (p) free.at_position[*p] = c;
-                        if (!work_.removed[1].contains(c) && (!p || coverage->counts.users[1][*p] == 0))
-                            free.available.insert(free.available.end(), c);
-                    }
-                }
-                auto& available = coverage->free_host->available;
-                while (!available.empty()) {
-                    const auto c = *available.begin();
-                    if (auto change = RecordRemoval(1, c)) changes.push_back(*change);
-                    if (Fits(1)) break;
-                }
-            }
+            const auto reserved = ReservedDemand(1);
+            if (!reserved) return false;
+            GdsCandidateFrontier::Cursor cursor{*coverage->catalogue_free_host};
+            capacity_[1]->SelectUntilFits(*reserved, [&] {
+                const auto c = cursor.Next();
+                if (!c) return false;
+                if (auto change = RecordRemoval(1, *c)) changes.push_back(*change);
+                return true;
+            });
             // These copies have no surviving route users. Refresh their shared
             // checkpoints together before choosing a Disk substitute or a logical loss.
             ApplyChanges(changes);
@@ -2104,7 +1891,7 @@ private:
                         !work_.view.Present(*key, CacheTier::kDisk))
                         continue;
                     const double rank = store_.UsesGds() ? store_.EvictionConfig().disk_block_costs[component.group] *
-                                                               coverage->counts.users[1][*component.position] *
+                                                               coverage->counts[1].At(*component.position).users *
                                                                Pool(1).Packing(component.group)
                                                          : 0;
                     if (!any_clean || rank < least_cost_overall ||
@@ -2241,6 +2028,7 @@ private:
     std::optional<std::set<std::size_t>> unavailable_;
     std::unordered_set<std::size_t> changed_availability_;
     std::array<std::unique_ptr<DropIndex>, 2> drop_indices_;
+    std::optional<GdsCopyRelief> copy_relief_{};
     // consumer may treat components_[tier] as the complete residency view.
     GdsProfileScope CpuProfile(GdsProfileStage stage, int tier) const {
         return {diagnostics_, stage, tier,
@@ -2249,13 +2037,11 @@ private:
                     return GdsProfileState{
                         .layout_keys = p.layout_ ? p.layout_->Size() : 0,
                         .points = p.checkpoints_.points.size(),
-                        .candidates = {p.using_device_view_
-                                           ? p.device_pages_.size()
-                                           : (p.candidate_views_[0] ? static_cast<std::size_t>(
-                                                                          p.candidate_views_[0]->slots.Total().eligible)
-                                                                    : p.components_[0].size()),
+                        .candidates = {(p.candidate_views_[0]
+                                            ? static_cast<std::size_t>(p.candidate_views_[0]->slots.EligibleCount())
+                                            : p.components_[0].size()),
                                        p.candidate_views_[1]
-                                           ? static_cast<std::size_t>(p.candidate_views_[1]->slots.Total().eligible)
+                                           ? static_cast<std::size_t>(p.candidate_views_[1]->slots.EligibleCount())
                                            : p.components_[1].size()},
                         .removed = {p.work_.removed[0].size(), p.work_.removed[1].size()},
                         .copies = p.work_.copies.size(),
@@ -2263,7 +2049,7 @@ private:
                         .dirty_routes = p.work_.dirty_routes.size(),
                         .undo_entries = p.undo_.size(),
                         .preview = p.preview_ != nullptr,
-                        .dense_device_view = p.using_device_view_,
+                        .dense_device_view = false,
                         .coverage = p.work_.coverage != nullptr};
                 },
                 this};
@@ -2273,19 +2059,11 @@ private:
     GdsPlanDiagnostics* diagnostics_;
     const std::chrono::steady_clock::time_point started_;
     const AdmissionCandidateConstraints* const constraints_;
-    const AdmissionCandidateConstraints* host_exclusions_{};
-    RecoveryIndex::PlacementProtection* protection_{nullptr};
     const PublicationPreview* const preview_;
     std::shared_ptr<const RecoveryLayout> layout_;
 
     std::array<std::vector<Component>, 2> components_;
     std::array<std::unique_ptr<CandidateView>, 2> candidate_views_;
-    // The dense Device view. When it is in use the range is the only Device
-    // census: no record per copy exists, and each copy's group, location and
-    // key are read from its layout position when a release needs them.
-    bool using_device_view_{false};
-    std::span<const CacheBlockRef* const> device_pages_;
-    std::span<const std::uint32_t> device_groups_;
     // Keys of components the layout does not cover. A deque keeps earlier
     // keys addressable while later components are admitted.
     std::deque<CacheKey> component_keys_;
@@ -2324,7 +2102,7 @@ public:
           catalogue_{store.RecoveryDependencies().CandidateCatalogue(CacheTier::kHost)},
           slots_{catalogue_.BySlot(), &catalogue_, Less},
           positions_{catalogue_.ByPosition(), &catalogue_, Less},
-          frontier_{positions_, slots_, &catalogue_, Less} {
+          frontier_{positions_, slots_, &catalogue_, Less, false} {
         frontier_.Add(0, layout_->Size());
     }
     void Protect(const RecoveryIndex::PlacementProtection& protection) {
@@ -2495,7 +2273,7 @@ std::optional<PlannedEviction> PlanTieredDeviceEviction(const CacheStore& store,
         GdsProfileScope initialization{diagnostics.get(), GdsProfileStage::PlannerInit, -1, nullptr, nullptr};
         planner.emplace(store, &constraints, checkpoints, started, diagnostics.get());
     }
-    if (!planner->FitDevice(demands, nullptr)) {
+    if (!planner->FitDevice(demands)) {
         if (diagnostics) diagnostics->Outcome(false, "fit_device");
         attempt.Return(false);
         {

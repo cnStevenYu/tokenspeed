@@ -22,6 +22,7 @@
 
 #include "cache/coordinator/admission_planner.h"
 #include "core/profile_span.h"
+#include "cache/coordinator/gds_admission_profile.h"
 #include "cache/coordinator/victim_set.h"
 
 #include <algorithm>
@@ -119,6 +120,7 @@ std::optional<AdmissionResult> CacheCoordinator::Admit(PrefixProbe&& prefix, std
                                                        std::optional<std::uint64_t> request_access_epoch,
                                                        const std::string& session_id,
                                                        const std::string& cache_group_id) {
+    GdsAdmissionProfile cpu_profile{store_};
     ProfileSpan profile_span{"CacheCoordinator::Admit"};
     return AdmitWith<AdmissionPlanner>(std::move(prefix), demands, progress, copy_in_blocks, copy_in_point,
                                        request_access_epoch, session_id, cache_group_id);

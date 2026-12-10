@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include "cache/coordinator/gds_profile.h"
+#include "cache/coordinator/gds_admission_profile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -133,6 +134,27 @@ void Print(const GdsProfileReport& report) {
                  report.process, report.store, thread, cpu && cpu_end ? *cpu_end - *cpu : -1, WallNs() - wall);
 }
 }  // namespace
+
+GdsAdmissionProfile::GdsAdmissionProfile(const CacheStore& store) {
+    if (store.EvictionConfig().policy != PrefixCacheEvictionConfig::Policy::kGds) return;
+    const auto every = SampleEvery();
+    if (!every) return;
+    static std::atomic<std::uint64_t> admissions{};
+    attempt_ = ++admissions;
+    if (attempt_ % every != 0) return;
+    sampled_ = true;
+    store_ = reinterpret_cast<std::uintptr_t>(&store);
+    cpu_begin_ = CpuNs();
+    wall_begin_ = WallNs();
+}
+GdsAdmissionProfile::~GdsAdmissionProfile() {
+    if (!sampled_) return;
+    const auto cpu_end = CpuNs();
+    const auto wall_ns = WallNs() - wall_begin_;
+    const auto cpu_ns = cpu_begin_ && cpu_end ? *cpu_end - *cpu_begin_ : -1;
+    spdlog::info("event=gds_admission_cpu attempt={} pid={} store={} thread={} cpu_ns={} wall_ns={}", attempt_,
+                 ProcessId(), store_, std::hash<std::thread::id>{}(std::this_thread::get_id()), cpu_ns, wall_ns);
+}
 
 GdsProfileSink* SetGdsProfileSinkForThread(GdsProfileSink* sink) {
     return std::exchange(thread_sink, sink);

@@ -120,17 +120,51 @@ struct RecoveryIndex::Impl {
             owner.ReleaseNodeSlot(slot);
         }
     };
+    struct CoverageContribution {
+        GdsCoverageRecord value;
+        std::uint64_t generation{};
+        std::unique_ptr<CoverageContribution> next;
+        explicit CoverageContribution(std::size_t owner) : value{owner, {}, false} {}
+    };
+    struct RetiredCoverage {
+        std::unique_ptr<CoverageContribution> head;
+        void Push(std::unique_ptr<CoverageContribution> value) noexcept {
+            value->next = std::move(head);
+            head = std::move(value);
+        }
+        std::unique_ptr<CoverageContribution> Pop() noexcept {
+            auto value = std::move(head);
+            if (value) head = std::move(value->next);
+            return value;
+        }
+        ~RetiredCoverage() {
+            while (Pop()) {
+            }
+        }
+    };
     struct Record {
+        Impl& owner;
         ContentHash hash;
         std::int32_t tokens;
+        std::unique_ptr<CoverageContribution> coverage;
         std::vector<std::vector<std::shared_ptr<Node>>> roots;
         Entry entry;
         std::int64_t required_blocks{0};
         bool counted{false};
         bool queued{false};
         std::uint64_t visited{0};
-        Record(ContentHash hash, std::int32_t tokens, std::size_t groups) : hash{hash}, tokens{tokens}, roots(groups) {}
+        Record(Impl& owner, ContentHash hash, std::int32_t tokens, std::size_t groups)
+            : owner{owner},
+              hash{hash},
+              tokens{tokens},
+              coverage{std::make_unique<CoverageContribution>(owner.AcquireCoverageOwner())},
+              roots(groups) {}
         ~Record() {
+            // An index that never borrowed coverage has no contribution to retire.
+            // A coordinate rebase also discards contributions from older generations.
+            if (coverage->generation != 0 && coverage->generation == owner.coverage_generation &&
+                coverage->value.paths && (!(*coverage->value.paths)[0].empty() || !(*coverage->value.paths)[1].empty()))
+                owner.retired_coverage.Push(std::move(coverage));
             for (const auto& group : roots)
                 for (const auto& root : group) std::erase(root->watchers, this);
         }
@@ -177,56 +211,6 @@ struct RecoveryIndex::Impl {
     // Append/retire in place between plans. A retained reader gets an immutable
     // snapshot; changing its topology starts a new layout instead.
     std::shared_ptr<RecoveryLayout> layout;
-    std::weak_ptr<const RecoveryLayout> device_layout;
-    std::size_t unplaced_device_pages{0};
-    std::vector<const CacheBlockRef*> device_pages;
-    std::vector<std::uint32_t> device_groups;
-    using DeviceSessionCounts =
-        std::map<std::weak_ptr<SessionCacheTag>, std::size_t, std::owner_less<std::weak_ptr<SessionCacheTag>>>;
-    // Each residency owns its session membership, including keys that have not
-    // acquired recovery coordinates yet. No cache block is retained here.
-    class DeviceSessionUse {
-    public:
-        DeviceSessionUse() = default;
-        DeviceSessionUse(DeviceSessionCounts& counts, const std::weak_ptr<SessionCacheTag>& session) {
-            if (session.expired()) return;
-            const auto entry = counts.try_emplace(session, 0).first;
-            ++entry->second;
-            counts_ = &counts;
-            entry_ = entry;
-        }
-        ~DeviceSessionUse() { Reset(); }
-        DeviceSessionUse(const DeviceSessionUse&) = delete;
-        DeviceSessionUse& operator=(const DeviceSessionUse&) = delete;
-        DeviceSessionUse(DeviceSessionUse&& other) noexcept
-            : counts_{std::exchange(other.counts_, nullptr)}, entry_{other.entry_} {}
-        DeviceSessionUse& operator=(DeviceSessionUse&& other) noexcept {
-            if (this != &other) {
-                Reset();
-                counts_ = std::exchange(other.counts_, nullptr);
-                entry_ = other.entry_;
-            }
-            return *this;
-        }
-
-    private:
-        void Reset() noexcept {
-            if (counts_ == nullptr) return;
-            _assert(entry_->second > 0, "a Device position owns its session membership");
-            if (--entry_->second == 0) counts_->erase(entry_);
-            counts_ = nullptr;
-        }
-        DeviceSessionCounts* counts_{nullptr};
-        DeviceSessionCounts::iterator entry_{};
-    };
-    // The census outlives the owning memberships in the residency registry.
-    DeviceSessionCounts device_session_counts;
-    struct DeviceEntry {
-        const CacheBlockRef* block;
-        DeviceSessionUse session;
-    };
-    std::unordered_map<CacheKey, DeviceEntry, CacheKeyHash> device_entries;
-    bool device_registry_initialized{false};
     void AppendLayoutLeaf(const Leaf& leaf) {
         if (!layout) return;
         if (layout.use_count() != 1) {
@@ -234,16 +218,8 @@ struct RecoveryIndex::Impl {
             return;
         }
         const auto pos = layout->Append(leaf);
+        if (CoverageCurrent()) coverage_updates.Extend(layout->Size());
         for (auto& catalogue : candidate_catalogues) catalogue->Map(leaf.key, pos, layout->Size(), layout.get());
-        if (device_layout.lock() != layout) return;
-        device_pages.resize(layout->Size());
-        device_groups.resize(layout->Size());
-        if (const auto entry = device_entries.find(leaf.key); entry != device_entries.end()) {
-            device_pages[pos] = entry->second.block;
-            device_groups[pos] = leaf.key.group_id;
-            _assert(unplaced_device_pages > 0, "a newly indexed resident key was previously unplaced");
-            --unplaced_device_pages;
-        }
     }
     void RetireLayoutLeaf(const CacheKey& key) {
         if (!layout) return;
@@ -251,11 +227,8 @@ struct RecoveryIndex::Impl {
             layout.reset();
             return;
         }
-        const auto pos = layout->Retire(key);
+        layout->Retire(key);
         for (auto& catalogue : candidate_catalogues) catalogue->Map(key, std::nullopt, layout->Size(), layout.get());
-        if (device_layout.lock() != layout) return;
-        if (device_entries.contains(key)) ++unplaced_device_pages;
-        device_pages[pos] = nullptr;
     }
     // Records own the range DAG. An index slot stays with each live range;
     // a retired slot links to the next one without allocating at destruction.
@@ -275,7 +248,77 @@ struct RecoveryIndex::Impl {
         next_free_slot[slot] = first_free_slot;
         first_free_slot = slot;
     }
+    std::weak_ptr<const RecoveryLayout> coverage_layout;
+    GdsCoverageUpdates coverage_updates;
+    RetiredCoverage retired_coverage;
+    std::size_t next_coverage_owner{1};
+    std::uint64_t coverage_generation{};
+    std::uint64_t coverage_rebases{};
     std::unordered_map<ContentHash, std::unique_ptr<Record>> records;
+    std::size_t AcquireCoverageOwner() {
+        FatalCheck(next_coverage_owner < std::numeric_limits<std::size_t>::max(), "coverage owner ids cannot overflow");
+        return next_coverage_owner++;
+    }
+    bool CoverageCurrent() const { return layout && coverage_layout.lock() == layout; }
+    template <typename Visit>
+    static void CoverageDifference(std::span<const RecoveryInterval> before, std::span<const RecoveryInterval> after,
+                                   Visit visit) {
+        std::size_t next = 0;
+        for (auto [first, end] : before) {
+            while (next < after.size() && after[next].past_end <= first) ++next;
+            for (auto i = next; i < after.size() && after[i].first < end; ++i) {
+                if (first < after[i].first) visit(RecoveryInterval{first, after[i].first});
+                first = std::max(first, after[i].past_end);
+                if (first >= end) break;
+            }
+            if (first < end) visit(RecoveryInterval{first, end});
+        }
+    }
+    void UpdateCoverage(Record& record) {
+        if (!CoverageCurrent()) return;
+        auto& contribution = *record.coverage;
+        GdsCoveragePaths paths;
+        const bool active = record.entry.Available();
+        if (active) {
+            paths[0] = layout->Intervals(record.entry.device_paths);
+            paths[1] = layout->Intervals(record.entry.host_paths);
+        }
+        const GdsCoveragePaths empty;
+        const auto& before = contribution.generation == coverage_generation && contribution.value.paths
+                                 ? *contribution.value.paths
+                                 : empty;
+        if (before == paths && contribution.generation == coverage_generation) {
+            contribution.value.active = active;
+            return;
+        }
+        for (std::size_t t = 0; t < 2; ++t) {
+            CoverageDifference(before[t], paths[t],
+                               [&](auto range) { coverage_updates.Adjust(t, range, contribution.value.owner, -1); });
+            CoverageDifference(paths[t], before[t],
+                               [&](auto range) { coverage_updates.Adjust(t, range, contribution.value.owner, 1); });
+        }
+        contribution.value.paths = std::make_shared<const GdsCoveragePaths>(std::move(paths));
+        contribution.value.active = active;
+        contribution.generation = coverage_generation;
+    }
+    void PrepareCoverage(const std::shared_ptr<const RecoveryLayout>& current) {
+        if (coverage_layout.lock() != current) {
+            ++coverage_rebases;
+            FatalCheck(++coverage_generation != 0, "coverage generation cannot overflow");
+            coverage_updates.Reset(current->Size());
+            while (retired_coverage.Pop()) {
+            }
+            coverage_layout = current;
+            for (auto& [hash, record] : records) UpdateCoverage(*record);
+            return;
+        }
+        while (auto retired = retired_coverage.Pop()) {
+            if (retired->generation != coverage_generation || !retired->value.paths) continue;
+            for (std::size_t t = 0; t < 2; ++t)
+                for (auto range : (*retired->value.paths)[t])
+                    coverage_updates.Adjust(t, range, retired->value.owner, -1);
+        }
+    }
     std::size_t batch_depth{0};
     std::vector<Record*> queued;
     std::uint64_t epoch{0};
@@ -524,6 +567,7 @@ struct RecoveryIndex::Impl {
             [](const Node& node) -> const Counts& { return node.counts; }, &record);
         Count(record.entry, true);
         record.counted = true;
+        UpdateCoverage(record);
     }
 
     void FlushRoutes() {
@@ -532,6 +576,7 @@ struct RecoveryIndex::Impl {
             record->queued = false;
         }
         queued.clear();
+        coverage_updates.Publish();
     }
 
     void AdvanceEpoch() {
@@ -584,31 +629,6 @@ struct RecoveryIndex::Impl {
             const bool available = record->entry.Available();
             Refresh(*record);
             if (disk_loss && available && !record->entry.Available()) ++disk_route_losses;
-        }
-    }
-
-    // Track every entry before recovery registration too. A later new leaf
-    // places just this entry, rather than rediscovering the entire prefix index.
-    void TrackDevicePage(const RecoveryResidencyEvent& event) {
-        if (event.present) {
-            const bool added =
-                device_entries
-                    .try_emplace(event.key,
-                                 DeviceEntry{event.block, DeviceSessionUse{device_session_counts, event.session}})
-                    .second;
-            FatalCheck(added, "one Device residency per key");
-        } else {
-            device_entries.erase(event.key);
-        }
-        if (!layout || device_layout.lock() != layout) return;
-        if (const auto position = layout->Position(event.key)) {
-            device_pages[*position] = event.present ? event.block : nullptr;
-            device_groups[*position] = event.key.group_id;
-        } else if (event.present) {
-            ++unplaced_device_pages;
-        } else {
-            _assert(unplaced_device_pages > 0, "a leaving unplaced entry belongs to the residency registry");
-            --unplaced_device_pages;
         }
     }
 
@@ -715,7 +735,55 @@ struct RecoveryIndex::View::State {
     Impl* index;
     // Allocate overrides only for ranges affected by this plan. Node slots can
     // be large after cache growth; touching one key must not zero the whole DAG.
-    std::unordered_map<std::size_t, tokenspeed::Counts> counts;
+    // Numeric override pages stay owned by this view, including cloned views.
+    class CountSlots {
+        static constexpr std::size_t page_size = 64;
+        struct Page {
+            std::uint64_t present{};
+            std::array<tokenspeed::Counts, page_size> values{};
+        };
+
+    public:
+        CountSlots() = default;
+        CountSlots(const CountSlots& other) {
+            pages_.resize(other.pages_.size());
+            for (std::size_t i = 0; i < pages_.size(); ++i)
+                if (other.pages_[i]) {
+                    pages_[i] = static_cast<Page*>(storage_.allocate(sizeof(Page), alignof(Page)));
+                    std::construct_at(pages_[i], *other.pages_[i]);
+                }
+        }
+        const tokenspeed::Counts* Find(std::size_t slot) const {
+            const auto page = slot / page_size, offset = slot % page_size;
+            if (page >= pages_.size() || !pages_[page] || !(pages_[page]->present & (std::uint64_t{1} << offset)))
+                return nullptr;
+            return &pages_[page]->values[offset];
+        }
+        tokenspeed::Counts& Acquire(std::size_t slot, const tokenspeed::Counts& value) {
+            const auto page = slot / page_size, offset = slot % page_size;
+            if (page >= pages_.size()) pages_.resize(page + 1);
+            if (!pages_[page]) {
+                pages_[page] = static_cast<Page*>(storage_.allocate(sizeof(Page), alignof(Page)));
+                std::construct_at(pages_[page]);
+            }
+            auto& data = *pages_[page];
+            const auto bit = std::uint64_t{1} << offset;
+            if (!(data.present & bit)) {
+                data.values[offset] = value;
+                data.present |= bit;
+            }
+            return data.values[offset];
+        }
+        void Erase(std::size_t slot) {
+            const auto page = slot / page_size, offset = slot % page_size;
+            if (page < pages_.size() && pages_[page]) pages_[page]->present &= ~(std::uint64_t{1} << offset);
+        }
+
+    private:
+        std::pmr::monotonic_buffer_resource storage_;
+        std::deque<Page*> pages_;
+    };
+    CountSlots counts;
     std::unordered_map<ContentHash, Entry> routes;
     std::unordered_set<CacheKey, CacheKeyHash> required_device_keys;
     std::uint64_t rejection_epoch{0};
@@ -727,14 +795,17 @@ struct RecoveryIndex::View::State {
         ContentHash hash;
         std::optional<Entry> previous;
     };
-    std::vector<std::variant<CountUndo, RouteUndo>> undo;
+    enum class UndoKind : std::uint8_t { kCount, kRoute };
+    std::vector<UndoKind> undo;
+    std::vector<CountUndo> count_undo;
+    std::vector<RouteUndo> route_undo;
     std::vector<std::size_t> transactions;
 
     explicit State(Impl& index) : index{&index} {}
     State(const State& other) : index{other.index}, counts{other.counts}, routes{other.routes} {}
 
     tokenspeed::Counts& AcquireCounts(const Impl::Node& node, const tokenspeed::Counts& default_value) {
-        return counts.try_emplace(node.slot, default_value).first->second;
+        return counts.Acquire(node.slot, default_value);
     }
     void RefreshRejections() {
         index->FlushRoutes();
@@ -743,15 +814,16 @@ struct RecoveryIndex::View::State {
         rejection_epoch = index->epoch;
     }
     const tokenspeed::Counts& Counts(const Impl::Node& node) const {
-        const auto found = counts.find(node.slot);
-        return found == counts.end() ? node.counts : found->second;
+        const auto* found = counts.Find(node.slot);
+        return found ? *found : node.counts;
     }
     void SetCounts(const Impl::Node& node, const tokenspeed::Counts& value) {
-        const auto found = counts.find(node.slot);
-        const auto& current = found == counts.end() ? node.counts : found->second;
+        const auto* found = counts.Find(node.slot);
+        const auto& current = found ? *found : node.counts;
         if (current == value) return;
         if (!transactions.empty()) {
-            undo.emplace_back(CountUndo{&node, found == counts.end() ? std::nullopt : std::optional{current}});
+            count_undo.push_back(CountUndo{&node, found ? std::optional{current} : std::nullopt});
+            undo.push_back(UndoKind::kCount);
         }
         AcquireCounts(node, node.counts) = value;
     }
@@ -759,28 +831,37 @@ struct RecoveryIndex::View::State {
     void SetRoute(const ContentHash& hash, Entry value) {
         const auto previous = routes.find(hash);
         if (!transactions.empty()) {
-            undo.emplace_back(
+            route_undo.push_back(
                 RouteUndo{hash, previous == routes.end() ? std::nullopt : std::optional{previous->second}});
+            undo.push_back(UndoKind::kRoute);
         }
         if (previous == routes.end())
             routes.emplace(hash, std::move(value));
         else
             previous->second = std::move(value);
     }
+    void ClearUndo() {
+        undo.clear();
+        count_undo.clear();
+        route_undo.clear();
+    }
     void Rollback(std::size_t mark) {
         while (undo.size() > mark) {
-            auto& change = undo.back();
-            if (auto* count = std::get_if<CountUndo>(&change)) {
-                if (count->previous)
-                    AcquireCounts(*count->node, count->node->counts) = *count->previous;
+            const auto change = undo.back();
+            if (change == UndoKind::kCount) {
+                const auto& count = count_undo.back();
+                if (count.previous)
+                    AcquireCounts(*count.node, count.node->counts) = *count.previous;
                 else
-                    counts.erase(count->node->slot);
+                    counts.Erase(count.node->slot);
+                count_undo.pop_back();
             } else {
-                auto& route = std::get<RouteUndo>(change);
+                auto& route = route_undo.back();
                 if (route.previous)
                     routes.insert_or_assign(route.hash, std::move(*route.previous));
                 else
                     routes.erase(route.hash);
+                route_undo.pop_back();
             }
             undo.pop_back();
         }
@@ -825,7 +906,7 @@ RecoveryIndex::View::Transaction::~Transaction() {
     if (!committed_) state_->Rollback(mark_);
     state_->required_device_keys.clear();
     state_->transactions.pop_back();
-    if (state_->transactions.empty()) state_->undo.clear();
+    if (state_->transactions.empty()) state_->ClearUndo();
 }
 void RecoveryIndex::View::Transaction::Commit() {
     committed_ = true;
@@ -844,23 +925,32 @@ std::vector<ContentHash> RecoveryIndex::View::ApplyAndReport(std::span<const Cha
     ProfileSpan profile_span{"RecoveryIndex::View::Apply"};
     state_->index->FlushRoutes();
     state_->required_device_keys.clear();
-    std::array<std::unordered_set<const Impl::Node*>, 32> levels;
-    std::unordered_set<const Impl::Record*> affected;
+    state_->index->AdvanceEpoch();
+    const auto epoch = state_->index->epoch;
+    std::array<std::vector<Impl::Node*>, 32> levels;
+    std::vector<const Impl::Record*> affected;
     state_->Reserve(changes.size());
     levels[0].reserve(changes.size());
     for (const auto& change : changes) {
-        const auto* node = state_->index->ranges.Find({change.key, 0});
+        auto* node = state_->index->ranges.Find({change.key, 0});
         if (!node) continue;
         auto values = state_->Counts(*node);
         if (values[PhysicalColumn(change.tier)] == change.present) continue;
         values[PhysicalColumn(change.tier)] = change.present;
         UpdateUnions(values, node->pending);
         state_->SetCounts(*node, values);
-        levels[0].insert(node);
+        if (node->visited != epoch) {
+            node->visited = epoch;
+            levels[0].push_back(node);
+        }
     }
     for (auto& level : levels) {
-        for (const auto* node : level) {
-            affected.insert(node->watchers.begin(), node->watchers.end());
+        for (auto* node : level) {
+            for (auto* record : node->watchers)
+                if (record->visited != epoch) {
+                    record->visited = epoch;
+                    affected.push_back(record);
+                }
             if (node->left) {
                 const auto& left = state_->Counts(*node->left);
                 const auto& right = state_->Counts(*node->right);
@@ -868,7 +958,11 @@ std::vector<ContentHash> RecoveryIndex::View::ApplyAndReport(std::span<const Cha
                 for (std::size_t c = 0; c < values.size(); ++c) values[c] = left[c] + right[c];
                 state_->SetCounts(*node, values);
             }
-            for (const auto* parent : node->parents) levels[parent->key.level].insert(parent);
+            for (auto* parent : node->parents)
+                if (parent->visited != epoch) {
+                    parent->visited = epoch;
+                    levels[parent->key.level].push_back(parent);
+                }
         }
     }
     std::vector<ContentHash> changed;
@@ -930,6 +1024,10 @@ const RecoveryIndex::Entry& RecoveryIndex::View::At(const ContentHash& hash) con
     return found == state_->routes.end() ? state_->index->records.at(hash)->entry : found->second;
 }
 
+bool RecoveryIndex::View::HasRouteOverride(const ContentHash& hash) const {
+    return state_->routes.contains(hash);
+}
+
 RecoveryIndex::Entry RecoveryIndex::View::Resolve(const ContentHash& hash, bool allow_device_copy) const {
     if (!allow_device_copy) return At(hash);
     const auto& record = *state_->index->records.at(hash);
@@ -965,9 +1063,17 @@ std::optional<double> RecoveryIndex::View::LoadCost(const ContentHash& hash, std
         const auto* leaf = index.ranges.Find({change.key, 0});
         if (!leaf || group >= record.roots.size()) continue;
         const bool required = std::ranges::any_of(record.roots[group], [&](const auto& root) {
-            return leaf->first >= root->first && leaf->first < root->past_end;
+            if (leaf->first < root->first || leaf->first >= root->past_end) return false;
+            // The registered DAG already owns the required leaf. Match that
+            // identity instead of probing checkpoint ancestry and constructing
+            // the expected key for every member of a large reference batch.
+            const auto* required_leaf = root.get();
+            while (required_leaf->left)
+                required_leaf = leaf->first < required_leaf->left->past_end ? required_leaf->left.get()
+                                                                            : required_leaf->right.get();
+            return required_leaf == leaf;
         });
-        if (!required || index.KeyAt(record, group, leaf->first) != change.key) continue;
+        if (!required) continue;
         const auto& values = state_->Counts(*leaf);
         const auto tier = static_cast<std::size_t>(change.tier);
         if (values[Column(change.tier)] && (change.tier != CacheTier::kHost || !leaf->pending))
@@ -1051,7 +1157,7 @@ RecoveryIndex::Registration RecoveryIndex::Register(const ContentHash& hash, std
     ProfileSpan profile_span{"RecoveryIndex::Register"};
     auto& impl = *impl_;
     impl.FlushRoutes();
-    auto record = std::make_unique<Impl::Record>(hash, tokens, impl.store.Groups().size());
+    auto record = std::make_unique<Impl::Record>(impl, hash, tokens, impl.store.Groups().size());
     for (auto i : impl.store.MatchOrder()) {
         if (impl.store.GroupIsState(i)) {
             impl.AddRange(*record, i, 0, 1);
@@ -1100,7 +1206,6 @@ void RecoveryIndex::Remove(const ContentHash& hash) noexcept {
 void RecoveryIndex::Apply(const RecoveryResidencyEvent& event) {
     ProfileSpan profile_span{"RecoveryIndex::Residency"};
     impl_->Set(event.key, PhysicalColumn(event.tier), event.present);
-    if (event.tier == CacheTier::kDevice) impl_->TrackDevicePage(event);
     if (event.tier != CacheTier::kDisk) {
         auto& catalogue = *impl_->candidate_catalogues[static_cast<std::size_t>(event.tier)];
         if (event.present && event.candidate_source)
@@ -1173,58 +1278,20 @@ GdsCandidateCatalogue& RecoveryIndex::CandidateCatalogue(CacheTier tier) const {
     return catalogue;
 }
 
-std::span<const CacheBlockRef* const> RecoveryIndex::IndexedDevicePages() const {
-    auto& impl = *impl_;
-    const auto& pool = impl.store.DevicePool();
-    const auto& groups = impl.store.Groups();
+GdsCoverageSnapshot RecoveryIndex::CoverageSnapshot() const {
+    impl_->FlushRoutes();
     const auto layout = Layout({});
-    for (const auto& group : groups)
-        if (group.Index().HasDemotedEntries(pool)) return {};
-    if (!impl.device_registry_initialized) {
-        std::size_t entries = 0;
-        for (const auto& group : groups) entries += group.Index().NumEntries(pool);
-        // RecoveryIndex can also be constructed against an already populated
-        // store. Seed those pre-existing residencies once, on the first read.
-        if (impl.device_entries.size() != entries)
-            for (const auto& group : groups)
-                group.Index().VisitIndexedBlocks(
-                    pool, [&](const CacheKey& key, const CacheBlockRef& ref, const SessionCacheOwner& session) {
-                        if (!impl.device_entries.contains(key))
-                            impl.TrackDevicePage({key, CacheTier::kDevice, true, &ref, session});
-                    });
-        impl.device_registry_initialized = true;
-    }
-    // Initial construction, snapshot replacement and amortized compaction
-    // rebase coordinates once. Ordinary registration and residency changes
-    // have already updated just their positions.
-    if (impl.device_layout.lock() != layout) {
-        ProfileSpan profile_span{"RecoveryIndex::DevicePageRebase"};
-        impl.device_pages.assign(layout->Size(), nullptr);
-        impl.device_groups.resize(layout->Size());
-        impl.unplaced_device_pages = 0;
-        for (const auto& [key, entry] : impl.device_entries) {
-            if (const auto pos = layout->Position(key)) {
-                impl.device_pages[*pos] = entry.block;
-                impl.device_groups[*pos] = key.group_id;
-            } else {
-                ++impl.unplaced_device_pages;
-            }
-        }
-        impl.device_layout = layout;
-    }
-    // An orphan remains in the persistent registry. Repeated reads do not
-    // rescan the prefix index while waiting for its recovery registration.
-    if (impl.unplaced_device_pages != 0) return {};
-    // Sharing may clear a session tag. A stale demotion only forces the
-    // general walk. New entries always advance the membership version.
-    for (const auto& entry : impl.device_session_counts)
-        if (const auto session = entry.first.lock(); session && session->demoted) return {};
-    return impl.device_pages;
+    impl_->PrepareCoverage(layout);
+    return {layout, impl_->coverage_updates.Snapshot()};
 }
-
-std::span<const std::uint32_t> RecoveryIndex::IndexedDeviceGroups() const {
-    if (IndexedDevicePages().empty()) return {};
-    return impl_->device_groups;
+std::optional<GdsCoverageRecord> RecoveryIndex::CoverageRecord(const ContentHash& hash) const {
+    const auto found = impl_->records.find(hash);
+    if (found == impl_->records.end()) return std::nullopt;
+    FatalCheck(CoverageRebases() != 0, "coverage records require a prepared snapshot");
+    return found->second->coverage->value;
+}
+std::uint64_t RecoveryIndex::CoverageRebases() const {
+    return impl_->coverage_rebases;
 }
 
 void RecoveryIndex::VisitDeviceMirrors(const std::function<bool(const CacheKey&)>& visit) const {

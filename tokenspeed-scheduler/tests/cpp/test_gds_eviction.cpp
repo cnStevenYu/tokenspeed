@@ -29,15 +29,18 @@
 #include <random>
 #include <tuple>
 #include <unordered_set>
+#include <spdlog/sinks/stdout_color_sinks.h>
 
 #include "cache/coordinator/admission_planner.h"
 #include "cache/coordinator/gds_coverage.h"
+#include "cache/coordinator/gds_source_index.h"
 #include "cache/coordinator/gds_drop_index.h"
 #include "cache/coordinator/gds_copy_relief.h"
 #include "cache/coordinator/gds_candidate_index.h"
 
 #include "cache/coordinator/gds_planner.h"
 #include "cache/coordinator/gds_tiered.h"
+#include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/coordinator/gds_profile.h"
 #include "cache/coordinator/recovery_route.h"
 #include "core/profile_span.h"
@@ -4645,5 +4648,516 @@ TEST_F(GdsWriteBack, LocationMetadataLookupDoesNotEmitOwnershipChanges) {
     EXPECT_EQ(cache.Store().LocationOf(device, 0, key), info->location);
     EXPECT_EQ(changes, 0);
     EXPECT_TRUE(info->block->unique_and_ready());
+}
+}  // namespace tokenspeed::test
+
+namespace tokenspeed::test {
+TEST(GdsCapacityUnitsTest, NonBinaryPackingHasExactSharedUnits) {
+    BlockPool pool{8, {1, 32, 9, 144, 1152}};
+    GdsCapacityUnits units{pool, 5};
+    EXPECT_EQ(units.Scale(), 1152);
+    EXPECT_EQ(units.Weight(0), 1152);
+    EXPECT_EQ(units.Weight(1), 36);
+    EXPECT_EQ(units.Weight(2), 128);
+    EXPECT_EQ(units.Weight(3), 8);
+    EXPECT_EQ(units.Weight(4), 1);
+    EXPECT_DOUBLE_EQ(units.Blocks(units.Weight(2) * 9), 1);
+    EXPECT_DOUBLE_EQ(units.Blocks(units.Weight(3) * 144), 1);
+}
+
+TEST(GdsCopyReliefTest, IntegerUnitsSurviveNestedReservationCancellation) {
+    GdsCopyRelief relief{1000000, {{3, 1.0 / 9, 128}, {700000, 1.0 / 144, 8}}};
+    EXPECT_EQ(relief.Query(0, 1000000).units, 136);
+    relief.Adjust(5, 1.0 / 1152, 1, 1);
+    relief.Adjust(3, 1.0 / 9, -1, 128);
+    EXPECT_EQ(relief.Query(0, 10).units, 1);
+    relief.Adjust(3, 1.0 / 9, 1, 128);
+    EXPECT_EQ(relief.Query(0, 10).units, 129);
+    relief.Adjust(5, 1.0 / 1152, -1, 1);
+    EXPECT_EQ(relief.Query(0, 1000000).units, 136);
+}
+}  // namespace tokenspeed::test
+
+namespace tokenspeed::test {
+class SourceProjectionForTest final : public GdsSourceProjection {
+public:
+    std::vector<std::pair<RecoveryInterval, GdsSourceTransform>> changes;
+    std::optional<GdsSourceTransform> Uniform(RecoveryInterval range, const GdsSourceSummary&) const override {
+        GdsSourceTransform result;
+        for (const auto& [cut, change] : changes) {
+            if (range.past_end <= cut.first || cut.past_end <= range.first) continue;
+            if (range.first < cut.first || cut.past_end < range.past_end) return std::nullopt;
+            result.remove |= change.remove;
+            result.add |= change.add;
+            result.lower = change.lower;
+        }
+        return result;
+    }
+};
+
+TEST(GdsSourceIndexTest, BulkUpdatesSnapshotsIntersectionsAndShortCircuitOrder) {
+    GdsSourceIndex sources;
+    sources.Extend(1000000);
+    sources.Set({{0, 1}, {10, 3}, {11, 5}, {12, 7}, {15, 9}, {700000, 2}}, 1);
+    const auto snapshot = sources;
+    sources.Set({{10, 0}, {11, 4}, {10, 2}}, 2);
+    EXPECT_EQ(snapshot.Query({10, 13}, nullptr).Present(1), 3);
+    EXPECT_EQ(sources.Query({10, 13}, nullptr).Present(1), 1);
+    EXPECT_EQ(sources.Revision(), 2);
+    EXPECT_EQ(sources.Revision({0, 1}), 1);
+    EXPECT_EQ(sources.Revision({10, 13}), sources.Query({10, 13}, nullptr).revision);
+    SourceProjectionForTest projected;
+    projected.changes = {{{10, 16}, {1, 0, -1}}};
+    const auto values = snapshot.Query({10, 16}, &projected);
+    EXPECT_EQ(values.counts[2], 1);
+    EXPECT_EQ(values.counts[4], 1);
+    EXPECT_EQ(values.counts[6], 1);
+    EXPECT_EQ(values.counts[8], 1);
+    std::vector<std::size_t> order;
+    const auto finished = snapshot.VisitSelected(
+        {0, 1000000},
+        [](auto range, const auto& value) -> std::optional<bool> {
+            const auto count = value.Present(1);
+            if (!count) return false;
+            return count == static_cast<std::int64_t>(range.past_end - range.first) ? std::optional{true}
+                                                                                    : std::nullopt;
+        },
+        true,
+        [&](auto range) {
+            for (auto pos = range.past_end; pos > range.first;) order.push_back(--pos);
+            return order.size() < 2;
+        });
+    EXPECT_FALSE(finished);
+    ASSERT_EQ(order.size(), 2);
+    EXPECT_EQ(order[0], 15);
+    EXPECT_EQ(order[1], 12);
+}
+
+TEST(GdsSourceCost, IntervalProjectionMatchesMixedSourcesAndNestedRollback) {
+    BlockPool device{64, {1, 1}}, host{64, {1, 1}}, disk{64, {1, 1}};
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1, 0}, 240.0 / 7, {0.4, 0.3}));
+    const Point point{24};
+    PublishPoint(cache, point);
+    const auto key = [&](std::size_t page) {
+        return CacheKey{.group_id = 0, .content_hash = ContentHash{point.hashes[page]}};
+    };
+    const CacheKey state{.group_id = 1, .content_hash = point.Hash()};
+    for (const auto backed : {key(1), key(3)}) {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, backed, std::nullopt);
+    }
+    for (const auto backed : {key(2), key(3), state}) {
+        auto block = disk.AcquireBlock(backed.group_id);
+        cache.Disk().CacheDiskBlock(block, backed, {});
+    }
+    auto& index = cache.Store().RecoveryDependencies();
+    const auto layout = index.Layout({});
+    RecoveryIndex::View view{index};
+    SourceProjectionForTest projection;
+    std::vector<RecoveryIndex::View::Change> removals;
+    for (const auto removed : {key(1), key(2), key(3), state}) {
+        const auto pos = layout->Position(removed);
+        ASSERT_TRUE(pos);
+        projection.changes.push_back({{*pos, *pos + 1}, {1, 0, -1}});
+        removals.push_back({removed, CacheTier::kDevice, false});
+    }
+    EXPECT_EQ(view.LoadCost(point.Hash(), layout, projection), view.LoadCost(point.Hash(), removals));
+    const auto base = view.Sources(layout);
+    {
+        RecoveryIndex::View::Transaction outer{view};
+        view.Apply(removals);
+        EXPECT_EQ(view.Sources(layout).Query({0, layout->Size()}, nullptr).Present(1), 3);
+        {
+            RecoveryIndex::View::Transaction inner{view};
+            const std::array change{RecoveryIndex::View::Change{key(3), CacheTier::kHost, false}};
+            view.Apply(change);
+            EXPECT_EQ(view.Sources(layout).Query({0, layout->Size()}, nullptr).Present(2), 1);
+        }
+        EXPECT_EQ(view.Sources(layout).Query({0, layout->Size()}, nullptr).Present(2), 2);
+    }
+    EXPECT_EQ(view.Sources(layout).Query({0, layout->Size()}, nullptr).counts,
+              base.Query({0, layout->Size()}, nullptr).counts);
+    projection.changes.push_back({{*layout->Position(key(5)), *layout->Position(key(5)) + 1}, {1, 0, -1}});
+    EXPECT_FALSE(view.LoadCost(point.Hash(), layout, projection));
+}
+
+TEST(GdsSourceCost, IntervalProjectionKeepsWrongBranchIdentityAndStateRequirement) {
+    BlockPool device{64, {1, 1}}, host{64, {1, 1}};
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1, 0}, 1024, {}));
+    Point a{8}, b{8};
+    b.tokens[0] = 999;
+    b.Rehash();
+    PublishPoint(cache, a);
+    PublishPoint(cache, b);
+    auto& index = cache.Store().RecoveryDependencies();
+    const auto layout = index.Layout({});
+    RecoveryIndex::View view{index};
+    SourceProjectionForTest projection;
+    const CacheKey other{.group_id = 0, .content_hash = ContentHash{b.hashes[0]}};
+    const auto pos = layout->Position(other);
+    ASSERT_TRUE(pos);
+    projection.changes = {{{*pos, *pos + 1}, {1, 0, -1}}};
+    EXPECT_EQ(view.LoadCost(a.Hash(), layout, projection), 0);
+    EXPECT_FALSE(view.LoadCost(b.Hash(), layout, projection));
+    const CacheKey state{.group_id = 1, .content_hash = a.Hash()};
+    const auto state_pos = layout->Position(state);
+    ASSERT_TRUE(state_pos);
+    projection.changes = {{{*state_pos, *state_pos + 1}, {1, 0, -1}}};
+    EXPECT_FALSE(view.LoadCost(a.Hash(), layout, projection));
+}
+}  // namespace tokenspeed::test
+
+namespace tokenspeed::test {
+TEST_F(GdsWriteThrough, PendingCopiesDeduplicateConfirmDeferAndCancelByResidency) {
+    const Point point{8};
+    Publish(point);
+    cache.Host().DropPendingStores();
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    cache.Host().QueueStore(key);
+    cache.Host().QueueStore(key);
+    ASSERT_TRUE(cache.Host().HasPendingStores());
+    const auto copies = cache.Host().TakePendingStores(10);
+    ASSERT_EQ(copies.size(), 1);
+    EXPECT_EQ(copies.front().key, key);
+    cache.Host().QueueStore(key);
+    EXPECT_FALSE(cache.Host().HasPendingStores());
+    cache.Store().RecoveryDependencies().DeferHostCopy(key);
+    EXPECT_FALSE(cache.Host().HasPendingStores());
+    cache.Host().QueueStore(key);
+    EXPECT_TRUE(cache.Host().HasPendingStores());
+    ASSERT_EQ(cache.Host().TakePendingStores(10).size(), 1);
+
+    {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, key, std::nullopt);
+    }
+    EXPECT_FALSE(cache.Host().HasPendingStores());
+    ASSERT_TRUE(cache.Host().TryEvictHostEntry(key));
+    EXPECT_FALSE(cache.Host().HasPendingStores());
+    cache.Host().QueueStore(key);
+    ASSERT_TRUE(cache.Host().HasPendingStores());
+    ASSERT_TRUE(cache.ClearDeviceCache());
+    EXPECT_FALSE(cache.Host().HasPendingStores());
+}
+
+TEST(GdsSourceCost, ResidentMemoInvalidatesOnTentativeChangesAndRollback) {
+    BlockPool device{64, {1, 1}}, host{64, {1, 1}};
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1, 0}, 8, {}));
+    const Point point{8};
+    PublishPoint(cache, point);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, key, std::nullopt);
+    }
+    auto& index = cache.Store().RecoveryDependencies();
+    const auto layout = index.Layout({});
+    RecoveryIndex::View view{index};
+    SourceProjectionForTest projection;
+    const std::array<std::uint64_t, 1> proposal{123};
+    EXPECT_EQ(view.LoadCost(point.Hash(), layout, projection, proposal, 0), 0);
+    {
+        RecoveryIndex::View::Transaction trial{view};
+        const std::array changes{RecoveryIndex::View::Change{key, CacheTier::kDevice, false}};
+        view.Apply(changes);
+        const auto cost = view.LoadCost(point.Hash(), layout, projection, proposal, 0);
+        ASSERT_TRUE(cost);
+        EXPECT_NEAR(*cost, 1.0 / 3, 1e-12);
+    }
+    EXPECT_EQ(view.LoadCost(point.Hash(), layout, projection, proposal, 0), 0);
+    const auto pos = layout->Position(key);
+    ASSERT_TRUE(pos);
+    projection.changes = {{{*pos, *pos + 1}, {1, 0, -1}}};
+    const std::array<std::uint64_t, 1> projected_proposal{124};
+    EXPECT_NEAR(*view.LoadCost(point.Hash(), layout, projection, projected_proposal, 0), 1.0 / 3, 1e-12);
+}
+
+TEST(GdsSourceCost, RouteDescriptorSurvivesCostOnlyChangesAndNestedUndo) {
+    BlockPool device{64, {1, 1}}, host{64, {1, 1}};
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1, 0}, 1024, {}));
+    const Point point{8};
+    PublishPoint(cache, point);
+    auto& index = cache.Store().RecoveryDependencies();
+    const auto layout = index.Layout({});
+    RecoveryIndex::View view{index};
+    const auto paths = *view.CoveragePaths(point.Hash(), layout);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    {
+        RecoveryIndex::View::Transaction trial{view};
+        const std::array host_change{RecoveryIndex::View::Change{key, CacheTier::kHost, true}};
+        view.Apply(host_change);
+        EXPECT_EQ(*view.CoveragePaths(point.Hash(), layout), paths);
+        const std::array remove{RecoveryIndex::View::Change{key, CacheTier::kDevice, false}};
+        view.Apply(remove);
+        EXPECT_FALSE((*view.CoveragePaths(point.Hash(), layout))[1].empty());
+    }
+    EXPECT_EQ(*view.CoveragePaths(point.Hash(), layout), paths);
+}
+}  // namespace tokenspeed::test
+
+namespace tokenspeed::test {
+TEST(GdsSourceCost, IntervalProjectionMatchesRequiredWindowsSinksTailsAndPromises) {
+    auto specs = Specs();
+    specs.push_back(CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
+                                   .sliding_window = 9,
+                                   .sink_tokens = 2,
+                                   .cache_blocks_per_lcm_block = 1,
+                                   .block_granularity = 2});
+    BlockPool device{256, {1, 1, 1}}, host{256, {1, 1, 1}}, disk{256, {1, 1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}, 64, {0.3, 0.2, 0.1}));
+    std::array points{Point{16}, Point{19}, Point{32}, Point{27}, Point{19}};
+    points.back().tokens[9] = 100;
+    points.back().Rehash();
+    for (const auto& point : points) PublishPoint(cache, point);
+    auto& index = cache.Store().RecoveryDependencies();
+    const auto layout = index.Layout({});
+    const auto leaves = index.Leaves();
+    std::mt19937 random{412};
+    for (int repeat = 0; repeat < 32; ++repeat) {
+        const auto& promised = leaves[random() % leaves.size()].key;
+        auto* node = cache.Store().Boundaries().Find(promised.content_hash);
+        ASSERT_NE(node, nullptr);
+        CacheEvictor::PendingHostStore pending{cache.Evictor(), *node, promised,
+                                               cache.Store().GroupIsState(promised.group_id), repeat % 2 == 0};
+        RecoveryIndex::View view{index};
+        std::vector<RecoveryIndex::View::Change> actual, removed;
+        SourceProjectionForTest projection;
+        for (const auto& leaf : leaves) {
+            if (random() % 4 == 0) actual.push_back({leaf.key, CacheTier::kHost, true});
+            if (random() % 4 == 0) actual.push_back({leaf.key, CacheTier::kDisk, true});
+            if (random() % 8 == 0) actual.push_back({leaf.key, CacheTier::kDevice, false});
+            if (random() % 3 == 0) {
+                const auto tier = static_cast<CacheTier>(random() % 3);
+                removed.push_back({leaf.key, tier, false});
+                const auto pos = layout->Position(leaf.key);
+                ASSERT_TRUE(pos);
+                projection.changes.push_back(
+                    {{*pos, *pos + 1}, {static_cast<std::uint8_t>(1 << static_cast<int>(tier)), 0, -1}});
+            }
+        }
+        view.Apply(actual);
+        for (const auto& point : points) {
+            SCOPED_TRACE(point.tokens.size());
+            SCOPED_TRACE(repeat);
+            const auto expected = view.LoadCost(point.Hash(), removed);
+            const auto projected = view.LoadCost(point.Hash(), layout, projection);
+            ASSERT_EQ(projected.has_value(), expected.has_value());
+            if (expected) EXPECT_NEAR(*projected, *expected, 1e-9);
+        }
+    }
+}
+}  // namespace tokenspeed::test
+
+namespace tokenspeed::test {
+TEST(GdsSourceCost, ResidentMemoFollowsCommittedCopiesWhenTheDeviceRouteDoesNotChange) {
+    BlockPool device{64, {1, 1}}, host{64, {1, 1}};
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1, 0}, 8, {}));
+    const Point point{8};
+    PublishPoint(cache, point);
+    auto& index = cache.Store().RecoveryDependencies();
+    const auto layout = index.Layout({});
+    RecoveryIndex::View view{index};
+    SourceProjectionForTest projection;
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    const auto pos = layout->Position(key);
+    ASSERT_TRUE(pos);
+    projection.changes = {{{*pos, *pos + 1}, {1, 0, -1}}};
+    const std::array<std::uint64_t, 1> proposal{1};
+    EXPECT_FALSE(view.LoadCost(point.Hash(), layout, projection, proposal, 0));
+    {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, key, std::nullopt);
+    }
+    EXPECT_TRUE(view.At(point.Hash()).device_ready);
+    ASSERT_TRUE(view.LoadCost(point.Hash(), layout, projection, proposal, 0));
+    EXPECT_NEAR(*view.LoadCost(point.Hash(), layout, projection, proposal, 0), 1.0 / 3, 1e-12);
+    ASSERT_TRUE(cache.Host().TryEvictHostEntry(key));
+    EXPECT_TRUE(view.At(point.Hash()).device_ready);
+    EXPECT_FALSE(view.LoadCost(point.Hash(), layout, projection, proposal, 0));
+}
+}  // namespace tokenspeed::test
+
+namespace tokenspeed::test {
+TEST_F(GdsWriteBack, CachedCapacityTracksPinningAndKeepsUnrelatedRangesAndMetadataUpdates) {
+    const Point point{8};
+    Publish(point);
+    auto& index = cache.Store().RecoveryDependencies();
+    const auto layout = index.Layout({});
+    auto& catalogue = index.CandidateCatalogue(CacheTier::kDevice);
+    catalogue.Bind(layout);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    const CacheKey other{.group_id = 0, .content_hash = ContentHash{point.hashes.front()}};
+    const auto pos = layout->Position(key), other_pos = layout->Position(other);
+    ASSERT_TRUE(pos);
+    ASSERT_TRUE(other_pos);
+    const auto before = catalogue.CapacityInRange(0, layout->Size());
+    const auto unrelated = catalogue.CapacityInRange(*other_pos, *other_pos + 1);
+    auto source = cache.AcquireDeviceCachedBlock(key);
+    ASSERT_TRUE(source);
+    const auto pinned = catalogue.CapacityInRange(0, layout->Size());
+    EXPECT_EQ(pinned.units, before.units - 1);
+    EXPECT_EQ(pinned.eligible, before.eligible - 1);
+    const auto unchanged = catalogue.CapacityInRange(*other_pos, *other_pos + 1);
+    EXPECT_EQ(unchanged.units, unrelated.units);
+    EXPECT_EQ(unchanged.revision, unrelated.revision);
+    source.reset();
+    const auto released = catalogue.CapacityInRange(0, layout->Size());
+    EXPECT_EQ(released.units, before.units);
+    source = cache.AcquireDeviceCachedBlock(key);
+    cache.GroupPrefixIndex(0).Register(device, source, key, 50, 1, CacheBoundaryKind::kEndpoint, nullptr, {});
+    source.reset();
+    const auto metadata = catalogue.CapacityInRange(0, layout->Size());
+    EXPECT_EQ(metadata.units, released.units);
+    EXPECT_EQ(metadata.revision, released.revision);
+    GdsCandidateRangeView view{catalogue.ByPosition(), &catalogue, [](const void* context, auto a, auto b) {
+                                   return static_cast<const GdsCandidateCatalogue*>(context)->Before(a, b);
+                               }};
+    const auto candidate = catalogue.AtPosition(*pos);
+    ASSERT_NE(candidate, kNoGdsCandidate);
+    view.SetLeaf(catalogue.PositionLeaf(candidate), {.revision = catalogue.NextRevision()});
+    EXPECT_GT(view.Revision(*pos, *pos + 1), catalogue.CapacityInRange(*pos, *pos + 1).revision);
+    EXPECT_EQ(view.Query(0, layout->Size()).units, before.units - 1);
+    const auto capacity = view.Capacity(0, layout->Size());
+    EXPECT_EQ(capacity.units, before.units - 1);
+    EXPECT_EQ(capacity.ordinary, before.ordinary - 1);
+    EXPECT_EQ(capacity.eligible, before.eligible - 1);
+    EXPECT_EQ(view.Capacity(*pos, *pos + 1).units, 0);
+    EXPECT_EQ(view.Capacity(*other_pos, *other_pos + 1).units, 1);
+    EXPECT_EQ(catalogue.CapacityInRange(0, layout->Size()).units, before.units);
+    view.Clear();
+    EXPECT_EQ(view.Capacity(0, layout->Size()).eligible, 0);
+}
+}  // namespace tokenspeed::test
+
+namespace tokenspeed::test {
+TEST(GdsCapacityUnitsDeathTest, RejectsUnrepresentablePackingBeforeIntegerOverflow) {
+    BlockPool pool{1, {65521, 65519, 65497, 65479}};
+    EXPECT_DEATH(
+        {
+            spdlog::set_default_logger(spdlog::stderr_color_mt("gds-capacity-test"));
+            const GdsCapacityUnits capacity(pool, 4);
+        },
+        "GDS capacity packing LCM");
+}
+}  // namespace tokenspeed::test
+
+namespace tokenspeed::test {
+TEST(GdsFixedBatch, MixedBackupsAndSparsePinsSelectOnlyReadableEligibleCopiesAfterChanges) {
+    BlockPool device{64, {1, 1}}, host{64, {1, 1}};
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}, 1024, {}));
+    const Point point{128};
+    PublishPoint(cache, point);
+    const auto key = [&](std::size_t page) {
+        return CacheKey{.group_id = 0, .content_hash = ContentHash{point.hashes[page]}};
+    };
+    const CacheKey state{.group_id = 1, .content_hash = point.Hash()};
+    for (std::size_t page = 0; page < point.hashes.size(); ++page)
+        if (page % 4 < 2) {
+            auto block = host.AcquireBlock(0);
+            cache.Host().CacheHostBlock(block, key(page), std::nullopt);
+        }
+    {
+        auto block = host.AcquireBlock(1);
+        cache.Host().CacheHostBlock(block, state, std::nullopt);
+    }
+    std::vector<CacheBlockRef> holds, fill;
+    for (std::size_t page = 0; page < point.hashes.size(); page += 2)
+        holds.push_back(cache.AcquireDeviceCachedBlock(key(page)));
+    while (device.NumEmptyLcmBlocks()) fill.push_back(device.AcquireBlock(0));
+    const auto plan = [&] {
+        std::pmr::monotonic_buffer_resource arena;
+        AdmissionCandidateConstraints constraints{&arena};
+        auto demand = EmptyBlockDemands(cache.Store());
+        demand[0].any_bucket_blocks = 6;
+        auto result = PlanTieredDeviceEviction(cache.Store(), constraints, demand, &arena);
+        EXPECT_TRUE(result);
+        std::unordered_set<CacheKey, CacheKeyHash> selected;
+        if (result)
+            for (const auto& victim : result->victims)
+                for (const auto& member : victim.members) {
+                    const auto found = cache.Store().Groups()[member.group_id].Index().KeyOf(device, member.location);
+                    EXPECT_TRUE(found);
+                    if (found) selected.insert(*found);
+                }
+        return selected;
+    };
+    const auto first = plan();
+    ASSERT_EQ(first.size(), 6);
+    EXPECT_TRUE(first.contains(state));
+    for (const auto page : {29, 25, 21, 17, 13}) EXPECT_TRUE(first.contains(key(page)));
+    EXPECT_EQ(plan(), first);
+    auto changed = cache.AcquireDeviceCachedBlock(key(29));
+    ASSERT_TRUE(changed);
+    const auto second = plan();
+    ASSERT_EQ(second.size(), 6);
+    EXPECT_TRUE(second.contains(state));
+    EXPECT_FALSE(second.contains(key(29)));
+    for (const auto page : {25, 21, 17, 13, 9}) EXPECT_TRUE(second.contains(key(page)));
+    changed.reset();
+    EXPECT_EQ(plan(), first);
+    ASSERT_TRUE(cache.Host().TryEvictHostEntry(key(13)));
+    const auto unbacked = plan();
+    ASSERT_EQ(unbacked.size(), 6);
+    EXPECT_TRUE(unbacked.contains(state));
+    EXPECT_FALSE(unbacked.contains(key(13)));
+    for (const auto page : {29, 25, 21, 17, 9}) EXPECT_TRUE(unbacked.contains(key(page)));
+    {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, key(13), std::nullopt);
+    }
+    EXPECT_EQ(plan(), first);
+}
+
+TEST(GdsFixedBatch, AppendedGroupRangesReleaseStateBeforeHistoryAtTheFirstFit) {
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage}};
+    BlockPool device{64, {1, 1, 1, 1}}, host{64, {1, 1, 1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}, 1024, {}));
+    const Point parent{16}, endpoint{24};
+    PublishPoint(cache, parent);
+    { const auto layout = cache.Store().RecoveryDependencies().Layout({}); }
+    PublishPoint(cache, endpoint);
+    for (const auto group : {0u, 2u}) {
+        const CacheKey key{.group_id = group, .content_hash = parent.Hash()};
+        const auto location = cache.Store().LocationOf(device, group, key);
+        ASSERT_TRUE(location);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, group, *location,
+                                                               &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    }
+    for (std::uint32_t group = 0; group < specs.size(); ++group) {
+        const auto keys = cache.Store().GroupIsState(group)
+                              ? std::vector<CacheKey>{{.group_id = group, .content_hash = endpoint.Hash()}}
+                              : cache.Store().KeysForGroup(endpoint.hashes, group);
+        for (const auto& key : keys) {
+            auto block = host.AcquireBlock(group);
+            cache.Host().CacheHostBlock(block, key, std::nullopt);
+        }
+    }
+    std::vector<CacheBlockRef> fill;
+    while (device.NumEmptyLcmBlocks()) fill.push_back(device.AcquireBlock(1));
+    std::pmr::monotonic_buffer_resource arena;
+    AdmissionCandidateConstraints constraints{&arena};
+    auto demand = EmptyBlockDemands(cache.Store());
+    demand[1].any_bucket_blocks = 3;
+    const auto plan = PlanTieredDeviceEviction(cache.Store(), constraints, demand, &arena);
+    ASSERT_TRUE(plan);
+    const auto& removals = plan->gds->tiered->device_removals;
+    ASSERT_EQ(removals.size(), 3);
+    for (const auto group : {0u, 2u})
+        EXPECT_TRUE(std::ranges::any_of(removals, [&](const auto& removal) {
+            return removal.key == CacheKey{.group_id = group, .content_hash = endpoint.Hash()};
+        }));
+    EXPECT_TRUE(plan->gds->tiered->losses.empty());
 }
 }  // namespace tokenspeed::test

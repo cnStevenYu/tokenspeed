@@ -108,6 +108,7 @@ std::optional<WriteBackOperation> TierTransferManager::startPendingStores(StoreS
     for (std::size_t i = 0; i < keys.size(); ++i) {
         CacheBlockRef& host_block_ref = host_allocation.blocks[i];
         if (!host_block_ref) {
+            if (coordinator_.Store().UsesGds()) coordinator_.Store().RecoveryDependencies().DeferHostCopy(keys[i]);
             continue;
         }
         const GroupAllocator& manager = coordinator_.Allocator(static_cast<std::int32_t>(group_ids[i]));

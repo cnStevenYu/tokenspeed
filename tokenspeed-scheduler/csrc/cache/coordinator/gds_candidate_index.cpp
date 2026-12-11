@@ -33,6 +33,8 @@
 namespace tokenspeed {
 GdsCandidateSummary GdsCandidateRanges::Merge(GdsCandidateSummary a, GdsCandidateSummary b) const {
     a.blocks += b.blocks;
+    a.units += b.units;
+    a.revision = std::max(a.revision, b.revision);
     a.ordinary += b.ordinary;
     a.eligible += b.eligible;
     if (b.first != kNoGdsCandidate && (a.first == kNoGdsCandidate || less_(context_, b.first, a.first)))
@@ -97,6 +99,17 @@ void GdsCandidateRanges::Flush() {
     }
     ++epoch_;
 }
+std::uint64_t GdsCandidateRanges::Revision(std::size_t begin, std::size_t end) const {
+    return begin < end ? Revision(root_, 0, width_, begin, end) : 0;
+}
+std::uint64_t GdsCandidateRanges::Revision(std::size_t node, std::uint64_t first, std::uint64_t width,
+                                           std::size_t begin, std::size_t end) const {
+    if (!node || end <= first || first + width <= begin) return 0;
+    if (begin <= first && first + width <= end) return nodes_[node].value.revision;
+    const auto half = width / 2;
+    return std::max(Revision(nodes_[node].child[0], first, half, begin, end),
+                    Revision(nodes_[node].child[1], first + half, half, begin, end));
+}
 void GdsCandidateRanges::Clear() {
     nodes_.clear();
     nodes_.emplace_back();
@@ -154,6 +167,8 @@ void GdsCandidateRangeView::Summaries::Clear() {
 }
 GdsCandidateSummary GdsCandidateRangeView::Merge(GdsCandidateSummary a, GdsCandidateSummary b) const {
     a.blocks += b.blocks;
+    a.units += b.units;
+    a.revision = std::max(a.revision, b.revision);
     a.ordinary += b.ordinary;
     a.eligible += b.eligible;
     if (b.first != kNoGdsCandidate && (a.first == kNoGdsCandidate || less_(context_, b.first, a.first)))
@@ -175,6 +190,7 @@ GdsCandidateSummary GdsCandidateRangeView::Value(std::size_t node, std::uint64_t
     return empty_base_ ? GdsCandidateSummary{} : base_.At(node).value;
 }
 void GdsCandidateRangeView::Clear() {
+    modified_ = true;
     empty_base_ = true;
     by_node_.Clear();
     overrides_.clear();
@@ -197,6 +213,7 @@ GdsCandidateId GdsCandidateRangeView::FirstPosition(std::size_t node, std::uint6
     return left != kNoGdsCandidate ? left : FirstPosition(base_.At(node).child[1], first + half, half, begin, end);
 }
 void GdsCandidateRangeView::Set(std::size_t position, GdsCandidateSummary value) {
+    modified_ = true;
     // Existing topology is reusable even when Clear hides its values. Native
     // callers pass the leaf handle directly; coordinate-only callers find it.
     if (position < base_.Width()) {
@@ -229,6 +246,7 @@ void GdsCandidateRangeView::Dirty(std::size_t node) const {
     if (node && by_node_.MarkDirty(node)) changed_[base_.At(node).height].push_back(node);
 }
 void GdsCandidateRangeView::SetLeaf(std::size_t leaf, GdsCandidateSummary value) {
+    modified_ = true;
     FatalCheck(leaf != 0 && base_.At(leaf).height == 0, "a candidate leaf belongs to the captured base");
     const auto* previous = by_node_.Find(leaf);
     const auto before = previous ? previous->eligible : (empty_base_ ? 0 : base_.At(leaf).value.eligible);
@@ -319,6 +337,43 @@ GdsCandidateSummary GdsCandidateRangeView::Query(std::size_t node, std::uint64_t
                  Query(base_.At(node).child[1], first + half, half, begin, end));
 }
 
+GdsCapacitySummary GdsCandidateRangeView::Capacity(std::size_t first, std::size_t end) const {
+    if (first >= end) return {};
+    Flush();
+    return Capacity(0, 0, width_, first, end);
+}
+GdsCapacitySummary GdsCandidateRangeView::Capacity(std::size_t node, std::uint64_t first, std::uint64_t width,
+                                                   std::size_t begin, std::size_t end) const {
+    if (end <= first || begin >= first + width) return {};
+    if (begin <= first && first + width <= end) {
+        const auto value = Value(node, first, width);
+        return {value.units, value.ordinary, value.eligible, value.revision};
+    }
+    node = BaseNode(node, first, width);
+    const auto half = width / 2;
+    auto value = Capacity(base_.At(node).child[0], first, half, begin, end);
+    const auto right = Capacity(base_.At(node).child[1], first + half, half, begin, end);
+    value.units += right.units;
+    value.ordinary += right.ordinary;
+    value.eligible += right.eligible;
+    value.revision = std::max(value.revision, right.revision);
+    return value;
+}
+
+std::uint64_t GdsCandidateRangeView::Revision(std::size_t begin, std::size_t end) const {
+    if (begin >= end) return 0;
+    Flush();
+    return Revision(0, 0, width_, begin, end);
+}
+std::uint64_t GdsCandidateRangeView::Revision(std::size_t node, std::uint64_t first, std::uint64_t width,
+                                              std::size_t begin, std::size_t end) const {
+    if (end <= first || first + width <= begin) return 0;
+    if (begin <= first && first + width <= end) return Value(node, first, width).revision;
+    node = BaseNode(node, first, width);
+    const auto half = width / 2;
+    return std::max(Revision(base_.At(node).child[0], first, half, begin, end),
+                    Revision(base_.At(node).child[1], first + half, half, begin, end));
+}
 bool GdsCandidateRangeView::Cursor::Compare::operator()(const Branch& a, const Branch& b) const {
     if (coordinate_order) return a.first > b.first;
     return view->less_(view->context_, b.candidate, a.candidate);
@@ -471,6 +526,31 @@ struct GdsCandidateCatalogue::Impl {
     };
     const CacheStore& store;
     CacheTier tier;
+    std::optional<GdsCapacityUnits> capacity_units;
+    struct CapacityRecord {
+        std::size_t end{};
+        std::uint64_t root_revision{};
+        GdsCapacitySummary value;
+        bool valid{};
+    };
+    std::unordered_map<std::size_t, CapacityRecord> capacity;
+    struct JointRecord {
+        std::uint64_t source{}, qualification{};
+        std::array<std::int64_t, 16> counts{};
+        bool valid{};
+    };
+    std::unordered_map<std::uint64_t, std::array<JointRecord, 12>> joint;
+    static std::uint64_t JointKey(RecoveryInterval range, std::size_t mode) {
+        const auto width = range.past_end - range.first;
+        FatalCheck(mode < 12 && std::has_single_bit(width) && range.first % width == 0,
+                   "joint source summaries use aligned nodes");
+        return GdsCandidateRanges::Key(range.first, width);
+    }
+    std::uint64_t revision{};
+    std::uint64_t NextRevision() {
+        FatalCheck(revision != std::numeric_limits<std::uint64_t>::max(), "candidate revisions cannot overflow");
+        return ++revision;
+    }
     FlatPointerIndex<Entry*, CacheKey, KeyOf, CacheKeyHash> by_key{nullptr};
     std::unordered_map<CacheBlockLocation, std::size_t, CacheBlockLocationHash> by_location;
     std::vector<std::unique_ptr<Entry>> entries;
@@ -530,8 +610,12 @@ struct GdsCandidateCatalogue::Impl {
     GdsCandidateSummary Summary(const Entry& entry) const {
         if (!entry.info.offered) return {};
         const auto* pool = tier == CacheTier::kDevice ? &store.DevicePool() : store.HostPool();
-        return {1.0 / pool->Packing(entry.info.key->group_id), !entry.info.demoted, 1, entry.id,
-                entry.info.position ? kNoGdsCandidate : entry.id};
+        return {1.0 / pool->Packing(entry.info.key->group_id),
+                !entry.info.demoted,
+                1,
+                entry.id,
+                entry.info.position ? kNoGdsCandidate : entry.id,
+                capacity_units->Weight(entry.info.key->group_id)};
     }
     void Dirty(Entry& entry) noexcept {
         if (entry.dirty) return;
@@ -625,9 +709,10 @@ struct GdsCandidateCatalogue::Impl {
         entry.demotion.Reset();
         Unlink(entry);
         summaries_dirty = true;
-        slots.SetLeaf(entry.slot_leaf, {});
+        const GdsCandidateSummary removed{.revision = NextRevision()};
+        slots.SetLeaf(entry.slot_leaf, removed);
         if (entry.position_leaf) {
-            positions.SetLeaf(entry.position_leaf, {});
+            positions.SetLeaf(entry.position_leaf, removed);
             at_position.Set(*entry.info.position, kNoGdsCandidate);
         }
         if (!entry.info.position) --unplaced_live;
@@ -641,7 +726,7 @@ struct GdsCandidateCatalogue::Impl {
     void Map(Entry& entry, std::optional<std::size_t> position) {
         if (entry.position_leaf) {
             summaries_dirty = true;
-            positions.SetLeaf(entry.position_leaf, {});
+            positions.SetLeaf(entry.position_leaf, {.revision = NextRevision()});
             at_position.Set(*entry.info.position, kNoGdsCandidate);
             entry.position_leaf = 0;
         }
@@ -660,8 +745,17 @@ struct GdsCandidateCatalogue::Impl {
 GdsCandidateCatalogue::GdsCandidateCatalogue(const CacheStore& store, CacheTier tier)
     : impl_{std::make_unique<Impl>(store, tier)} {}
 GdsCandidateCatalogue::~GdsCandidateCatalogue() = default;
+std::uint64_t GdsCandidateCatalogue::NextRevision() {
+    return impl_->NextRevision();
+}
+
 void GdsCandidateCatalogue::Add(const CacheCandidateSource& source) {
     auto& impl = *impl_;
+    // CacheStore constructs the recovery index before its groups. Geometry
+    // becomes available when a real source is first registered.
+    if (!impl.capacity_units)
+        impl.capacity_units.emplace(impl.tier == CacheTier::kDevice ? impl.store.DevicePool() : *impl.store.HostPool(),
+                                    impl.store.Groups().size());
     const auto snapshot = source.Snapshot();
     if (impl.by_key.Find(*snapshot.key)) return;
     const auto id = impl.free_ids.empty() ? impl.entries.size() : impl.free_ids.back();
@@ -690,7 +784,16 @@ void GdsCandidateCatalogue::Flush() {
     while (impl.dirty_head) {
         auto& entry = *impl.dirty_head;
         impl.Unlink(entry);
-        const auto value = impl.Summary(entry);
+        auto value = impl.Summary(entry);
+        const auto same_capacity = [](const auto& a, const auto& b) {
+            return a.units == b.units && a.ordinary == b.ordinary && a.eligible == b.eligible;
+        };
+        const auto& previous = impl.slots.At(entry.slot_leaf).value;
+        const auto changed =
+            !same_capacity(value, previous) ||
+            (entry.position_leaf && !same_capacity(value, impl.positions.At(entry.position_leaf).value));
+        // Order-only metadata changes still rebuild minima, without invalidating capacity.
+        value.revision = changed ? impl.NextRevision() : previous.revision;
         impl.slots.SetLeaf(entry.slot_leaf, value);
         if (entry.position_leaf) impl.positions.SetLeaf(entry.position_leaf, value);
     }
@@ -707,6 +810,8 @@ void GdsCandidateCatalogue::Bind(std::shared_ptr<const RecoveryLayout> layout) {
     ProfileSpan profile_span{"GdsCandidateCatalogue::Rebase"};
     Flush();
     impl.positions.Clear();
+    impl.capacity.clear();
+    impl.joint.clear();
     impl.at_position.Reset(layout->Size());
     impl.unplaced_live = impl.live;
     for (auto& owned : impl.entries)
@@ -724,6 +829,39 @@ void GdsCandidateCatalogue::Map(const CacheKey& key, std::optional<std::size_t> 
     if (impl.layout.lock().get() != layout) return;
     impl.at_position.Extend(layout_size);
     if (auto* entry = impl.by_key.Find(key)) impl.Map(*entry, position);
+}
+std::optional<std::array<std::int64_t, 16>> GdsCandidateCatalogue::JointSources(RecoveryInterval range,
+                                                                                std::size_t mode,
+                                                                                std::uint64_t source_revision,
+                                                                                std::uint64_t qualification_revision) {
+    const auto found = impl_->joint.find(Impl::JointKey(range, mode));
+    if (found == impl_->joint.end()) return std::nullopt;
+    const auto& value = found->second[mode];
+    if (!value.valid || value.source != source_revision || value.qualification != qualification_revision)
+        return std::nullopt;
+    return value.counts;
+}
+void GdsCandidateCatalogue::RememberJointSources(RecoveryInterval range, std::size_t mode,
+                                                 std::uint64_t source_revision, std::uint64_t qualification_revision,
+                                                 const std::array<std::int64_t, 16>& counts) {
+    impl_->joint[Impl::JointKey(range, mode)][mode] = {source_revision, qualification_revision, counts, true};
+}
+GdsCapacitySummary GdsCandidateCatalogue::CapacityInRange(std::size_t first, std::size_t end) {
+    Flush();
+    auto& impl = *impl_;
+    const auto revision = impl.positions.At(impl.positions.Root()).value.revision;
+    auto& cached = impl.capacity[first];
+    if (cached.valid && cached.end == end) {
+        if (cached.root_revision == revision) return cached.value;
+        if (cached.value.revision == impl.positions.Revision(first, end)) {
+            cached.root_revision = revision;
+            return cached.value;
+        }
+    }
+    GdsCandidateRangeView view{impl.positions, &impl, Impl::Less};
+    const auto value = view.Capacity(first, end);
+    cached = {end, revision, value, true};
+    return cached.value;
 }
 std::size_t GdsCandidateCatalogue::Slots() const {
     return impl_->entries.size();

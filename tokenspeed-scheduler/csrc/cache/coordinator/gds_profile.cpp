@@ -171,6 +171,8 @@ const char* GdsProfileStageName(GdsProfileStage stage) {
                                       "GatherDeviceCandidates",
                                       "GatherHostCandidates",
                                       "BuildDeviceBatches",
+                                      "FractionalBlocks",
+                                      "LogicalRecoveryCost",
                                       "ReferenceRecoveryCost",
                                       "AllEligibleDeviceFits",
                                       "ReleaseSafeDeviceCopies",

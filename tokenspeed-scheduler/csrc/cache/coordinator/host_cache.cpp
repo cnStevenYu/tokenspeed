@@ -45,6 +45,17 @@
 namespace tokenspeed {
 
 std::vector<HostCache::StoreCandidate> HostCache::TakePendingStores(std::size_t max_candidates) {
+    if (store_.UsesGds()) {
+        std::vector<StoreCandidate> pending;
+        for (auto& key : store_.RecoveryDependencies().TakePendingHostCopies(max_candidates)) {
+            const auto& index = store_.Groups()[key.group_id].Index();
+            const auto location = store_.LocationOf(store_.DevicePool(), key.group_id, key);
+            const auto metadata = location ? index.MetadataFor(store_.DevicePool(), *location) : std::nullopt;
+            if (metadata && metadata->session && metadata->session->ended) continue;
+            pending.push_back({std::move(key)});
+        }
+        return pending;
+    }
     const auto past_end =
         pending_stores_.begin() + static_cast<std::ptrdiff_t>(std::min(max_candidates, pending_stores_.size()));
     std::vector<StoreCandidate> pending(std::make_move_iterator(pending_stores_.begin()),
@@ -58,6 +69,21 @@ std::vector<HostCache::StoreCandidate> HostCache::TakePendingStores(std::size_t 
         return metadata && metadata->session && metadata->session->ended;
     });
     return pending;
+}
+
+bool HostCache::HasPendingStores() const {
+    return store_.UsesGds() ? store_.RecoveryDependencies().HasPendingHostCopies() : !pending_stores_.empty();
+}
+void HostCache::QueueStore(CacheKey key) {
+    if (store_.UsesGds())
+        store_.RecoveryDependencies().RequestHostCopy(key);
+    else
+        pending_stores_.push_back({std::move(key)});
+}
+void HostCache::DropPendingStores() {
+    store_candidates_dropped_by_flush_ +=
+        store_.RecoveryDependencies().DropPendingHostCopies() + pending_stores_.size();
+    pending_stores_.clear();
 }
 
 void HostCache::QueueCachedBlocksForStore(std::span<const std::string> content_hashes) {
@@ -87,7 +113,7 @@ void HostCache::queueCachedBlocksForStore(std::span<const std::string> content_h
                 evictor_.IsDemotedEntry(index.Inspect(store_.DevicePool(), key)->metadata)) {
                 continue;
             }
-            pending_stores_.push_back(StoreCandidate{.key = std::move(key)});
+            QueueStore(std::move(key));
         }
     }
 }
@@ -219,18 +245,19 @@ HostCache::HostAllocationBatch HostCache::acquireGdsBlocks(std::span<const std::
     HostAllocationBatch batch;
     batch.blocks.resize(groups.size());
     batch.stats.requested = groups.size();
-    for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-        std::vector<std::size_t> rows;
-        std::vector<std::int32_t> owners;
-        for (std::size_t row = 0; row < groups.size(); ++row)
-            if (selected.accepted[row] && groups[row] == g) {
-                rows.push_back(row);
-                owners.push_back(buckets[row]);
-            }
-        auto blocks = store_.HostPool()->AcquireBlocksInBuckets(static_cast<std::uint32_t>(g), owners);
-        FatalCheck(blocks.size() == rows.size(), "joint Host placement did not fit its preview");
-        for (std::size_t i = 0; i < rows.size(); ++i) batch.blocks[rows[i]] = std::move(blocks[i]);
-        batch.stats.allocated += rows.size();
+    std::vector<std::vector<std::size_t>> rows(store_.Groups().size());
+    std::vector<std::vector<std::int32_t>> owners(store_.Groups().size());
+    for (std::size_t row = 0; row < groups.size(); ++row)
+        if (selected.accepted[row]) {
+            rows[groups[row]].push_back(row);
+            owners[groups[row]].push_back(buckets[row]);
+        }
+    for (std::size_t g = 0; g < rows.size(); ++g) {
+        if (rows[g].empty()) continue;
+        auto blocks = store_.HostPool()->AcquireBlocksInBuckets(static_cast<std::uint32_t>(g), owners[g]);
+        FatalCheck(blocks.size() == rows[g].size(), "joint Host placement did not fit its preview");
+        for (std::size_t i = 0; i < rows[g].size(); ++i) batch.blocks[rows[g][i]] = std::move(blocks[i]);
+        batch.stats.allocated += rows[g].size();
     }
     batch.stats.unallocated = batch.stats.requested - batch.stats.allocated;
     return batch;

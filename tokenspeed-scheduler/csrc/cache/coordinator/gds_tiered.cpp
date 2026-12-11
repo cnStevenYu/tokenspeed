@@ -38,8 +38,10 @@
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/eviction_plan.h"
 #include "cache/coordinator/gds_coverage.h"
+#include "cache/coordinator/gds_source_index.h"
 #include "cache/coordinator/gds_drop_index.h"
 #include "cache/coordinator/gds_copy_relief.h"
+#include "cache/coordinator/gds_capacity_units.h"
 #include "cache/coordinator/gds_candidate_index.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 
@@ -214,6 +216,8 @@ public:
           held_{checkpoints_.held},
           demand_{EmptyBlockDemands(store), EmptyBlockDemands(store)},
           copy_blocks_by_bucket_(store.Groups().size()) {
+        capacity_units_[0].emplace(store.DevicePool(), store.Groups().size());
+        if (store.HostPool()) capacity_units_[1].emplace(*store.HostPool(), store.Groups().size());
         for (std::size_t group = 0; group < copy_blocks_by_bucket_.size(); ++group)
             copy_blocks_by_bucket_[group].assign(store.Groups()[group].Allocator().ShardCount(), 0);
         work_.stats.watermark = store.Checkpoints().Watermark();
@@ -510,8 +514,13 @@ private:
             const auto copy = planner.CopyInfo(tier, c);
             GdsCandidateSummary value;
             if (present && Offered(c))
-                value = {1.0 / planner.Pool(tier).Packing(copy.group), !copy.demoted, 1, c,
-                         copy.position ? kNoGdsCandidate : c};
+                value = {1.0 / planner.Pool(tier).Packing(copy.group),
+                         !copy.demoted,
+                         1,
+                         c,
+                         copy.position ? kNoGdsCandidate : c,
+                         planner.capacity_units_[tier]->Weight(copy.group)};
+            value.revision = catalogue.NextRevision();
             if (c < slots_count) {
                 slots.SetLeaf(catalogue.SlotLeaf(c), value);
                 if (copy.position) positions.SetLeaf(catalogue.PositionLeaf(c), value);
@@ -519,6 +528,11 @@ private:
                 slots.Set(c, value);
                 if (copy.position) positions.Set(*copy.position, value);
             }
+        }
+        GdsCapacitySummary Capacity(std::size_t first, std::size_t end) const {
+            const auto base = catalogue.CapacityInRange(first, end);
+            if (base_enabled && (!positions.Modified() || positions.Revision(first, end) == base.revision)) return base;
+            return positions.Capacity(first, end);
         }
         void ExcludeAll() {
             base_enabled = false;
@@ -548,8 +562,9 @@ private:
     using Rank = std::tuple<bool, double, bool, std::uint64_t, std::size_t>;
     enum class DeviceBatchKind : std::size_t { kBacked, kOther };
     struct DeviceBatch {
-        std::vector<std::size_t> pages;
+        std::shared_ptr<const std::vector<RecoveryInterval>> ranges;
         double relief{0};
+        std::int64_t relief_units{0};
         std::optional<Rank> rank;
     };
     static std::size_t BatchUnits(std::size_t points) {
@@ -559,8 +574,6 @@ private:
     struct DropIndex {
         static constexpr auto missing = std::numeric_limits<std::size_t>::max();
         std::size_t tier;
-        bool fractional_packing{};
-        std::unordered_map<std::size_t, std::size_t> copy_order;
         // Per point: its route's flags and whether it counts towards coverage.
         std::vector<RouteState> routes;
         std::vector<bool> active;
@@ -611,20 +624,23 @@ private:
         const auto c = ComponentIdAt(index, tier, pos);
         if (c != DropIndex::missing && !work_.removed[tier].contains(c)) {
             const auto component = CopyInfo(tier, c);
-            result = {1.0 / Pool(tier).Packing(component.group), !component.demoted};
+            result = {1.0 / Pool(tier).Packing(component.group), !component.demoted,
+                      capacity_units_[tier]->Weight(component.group)};
         }
         if (tier == 1 && index.copies.contains(pos)) {
             result.blocks += 1.0 / Pool(1).Packing(layout_->KeyAt(pos).group_id);
             ++result.ordinary;
+            result.units += capacity_units_[1]->Weight(layout_->KeyAt(pos).group_id);
         }
         return result;
     }
 
     DropRelief RangeRelief(const DropIndex& index, std::size_t tier, std::size_t first, std::size_t end) const {
         if (tier != index.tier) return {};
+        if (end - first == 1) return PageRelief(index, first);
         if (candidate_views_[tier]) {
-            const auto value = candidate_views_[tier]->positions.Query(first, end);
-            DropRelief result{value.blocks, value.ordinary};
+            const auto value = candidate_views_[tier]->Capacity(first, end);
+            DropRelief result{capacity_units_[tier]->Blocks(value.units), value.ordinary, value.units};
             if (tier == 1) result += copy_relief_->Query(first, end);
             return result;
         }
@@ -635,8 +651,7 @@ private:
 
     DropRelief SplitRelief(DropIndex& index, std::size_t tier, std::size_t first, std::size_t end) const {
         constexpr auto width = DropIndex::relief_block_size;
-        if (tier != index.tier || index.fractional_packing || end - first < 2 * width)
-            return RangeRelief(index, tier, first, end);
+        if (tier != index.tier || end - first < 2 * width) return RangeRelief(index, tier, first, end);
         const auto aligned = ((first + width - 1) / width) * width;
         auto result = RangeRelief(index, tier, first, aligned);
         auto pos = aligned;
@@ -659,12 +674,11 @@ private:
             copies.reserve(work_.copies.size());
             for (const auto& key : work_.copies)
                 if (const auto position = layout_->Position(key))
-                    copies.push_back({*position, 1.0 / Pool(1).Packing(key.group_id)});
+                    copies.push_back(
+                        {*position, 1.0 / Pool(1).Packing(key.group_id), capacity_units_[1]->Weight(key.group_id)});
             copy_relief_.emplace(layout_->Size(), std::move(copies));
         }
         auto index = std::make_unique<DropIndex>(this, tier, checkpoints_.points.size());
-        for (const auto& group : store_.Groups())
-            index->fractional_packing |= !std::has_single_bit(static_cast<unsigned>(Pool(tier).Packing(group.Id())));
         if (host_candidates_ready_) PrepareHostPositions(*index);
         for (const auto& key : work_.copies)
             if (const auto pos = layout_->Position(key)) index->copies.insert(*pos);
@@ -706,37 +720,9 @@ private:
         return index;
     }
 
-    // Reordering sums of 1/3 (or another non-binary fraction) changes GDS
-    // tie breaks. Reproduce the physical census order on this owner's
-    // exclusive pages. The common power-of-two geometry has exact sums.
-    double FractionalBlocks(DropIndex& index, std::size_t u) const {
-        std::vector<std::size_t> physical, copies;
-        const auto t = index.tier;
-        for (auto range : (*index.paths[u])[t]) {
-            index.intervals[t].Exclusive(range, u + 1, [&](auto first, auto end) {
-                for (auto p = first; p < end; ++p) {
-                    const auto c = ComponentIdAt(index, t, p);
-                    if (c != DropIndex::missing && !work_.removed[t].contains(c)) physical.push_back(c);
-                    if (t == 1 && index.copies.contains(p)) copies.push_back(p);
-                }
-            });
-        }
-        if (candidate_views_[t])
-            std::ranges::sort(physical, [&](auto a, auto b) { return CandidateBefore(t, a, b); });
-        else
-            SortGdsCoordinates(physical, std::identity{});
-        double blocks = 0;
-        for (auto c : physical) blocks += 1.0 / Pool(t).Packing(CopyInfo(t, c).group);
-        if (!copies.empty()) {
-            if (index.copy_order.empty()) {
-                std::size_t order = 0;
-                for (const auto& key : work_.copies)
-                    if (const auto pos = layout_->Position(key)) index.copy_order.emplace(*pos, order++);
-            }
-            SortGdsCoordinates(copies, [&](auto p) { return index.copy_order.at(p); });
-            for (auto p : copies) blocks += 1.0 / Pool(t).Packing(layout_->KeyAt(p).group_id);
-        }
-        return blocks;
+    double FractionalBlocks(const DropIndex& index, std::size_t u) const {
+        auto cpu_profile = CpuProfile(GdsProfileStage::FractionalBlocks, static_cast<int>(index.tier));
+        return capacity_units_[index.tier]->Blocks(index.relief[u].units);
     }
 
     void EnsureHostCandidates() {
@@ -800,37 +786,207 @@ private:
         if (run.users == 1) index.dirty.insert(run.owners - 1);
     }
 
-    double ProjectedRecoveryCost(const DropIndex& index, std::size_t u,
-                                 std::span<const RecoveryIndex::View::Change> removals) const {
-        auto cpu_profile = CpuProfile(GdsProfileStage::ReferenceRecoveryCost, 0);
-        const auto [without, fallback] = WithoutPoint(u, index.routes, index.nearest);
-        // Preview inputs are physically protected from every ordinary batch.
-        const auto& hash = checkpoints_.points[u].hash;
-        const auto load = preview_ && preview_->Holds(hash) ? std::optional{Route(hash).load_read_cost}
-                                                            : work_.view.LoadCost(hash, removals);
-        return load ? std::min(without, *load) : without;
+    // Boundaries describe proposed changes; eligibility comes from the live
+    // candidate overlay. Physical Host removal never clears a reserved promise.
+    struct SourceProjection final : GdsSourceProjection {
+        const Planner& planner;
+        const DropIndex& index;
+        std::array<std::vector<RecoveryInterval>, 2> ranges;
+        int lower;
+        int qualification;
+        SourceProjection(const Planner& planner, const DropIndex& index,
+                         std::array<std::vector<RecoveryInterval>, 2> ranges, int lower, int qualification)
+            : planner{planner}, index{index}, ranges{std::move(ranges)}, lower{lower}, qualification{qualification} {}
+        static std::optional<bool> Inside(std::span<const RecoveryInterval> ranges, RecoveryInterval range) {
+            const auto at = std::lower_bound(ranges.begin(), ranges.end(), range.first,
+                                             [](auto a, auto first) { return a.past_end <= first; });
+            if (at == ranges.end() || at->first >= range.past_end) return false;
+            if (at->first <= range.first && at->past_end >= range.past_end) return true;
+            return std::nullopt;
+        }
+        std::int64_t Eligible(std::size_t tier, RecoveryInterval range) const {
+            if (range.past_end - range.first == 1) {
+                const auto c = planner.ComponentIdAt(index, tier, range.first);
+                const auto physical = c != DropIndex::missing &&
+                                      (qualification == 0 || planner.CopyInfo(tier, c).demoted == (qualification == 2));
+                return physical || (tier == 1 && qualification != 2 && index.copies.contains(range.first));
+            }
+            const auto value = planner.candidate_views_[tier]
+                                   ? planner.candidate_views_[tier]->Capacity(range.first, range.past_end)
+                                   : GdsCapacitySummary{};
+            auto count = qualification == 0   ? value.eligible
+                         : qualification == 1 ? value.ordinary
+                                              : value.eligible - value.ordinary;
+            if (tier == 1 && planner.copy_relief_ && qualification != 2)
+                count += planner.copy_relief_->Query(range.first, range.past_end).ordinary;
+            return count;
+        }
+        std::optional<std::size_t> SingleTier(RecoveryInterval range) const {
+            const auto device = Inside(ranges[0], range), host = Inside(ranges[1], range);
+            if (!device || !host || *device == *host) return std::nullopt;
+            return *device ? 0 : 1;
+        }
+        std::size_t Mode(std::size_t tier, RecoveryInterval range) const {
+            const auto value = planner.candidate_views_[tier]
+                                   ? planner.candidate_views_[tier]->Capacity(range.first, range.past_end)
+                                   : GdsCapacitySummary{};
+            auto all = value.eligible;
+            if (tier == 1 && planner.copy_relief_)
+                all += planner.copy_relief_->Query(range.first, range.past_end).ordinary;
+            const auto effective = qualification && Eligible(tier, range) == all ? 0 : qualification;
+            return tier == 0 ? static_cast<std::size_t>(effective * 3 + lower + 1) : 9 + effective;
+        }
+        std::uint64_t Revision(std::size_t tier, RecoveryInterval range) const {
+            return planner.candidate_views_[tier]
+                       ? planner.candidate_views_[tier]->Capacity(range.first, range.past_end).revision
+                       : 0;
+        }
+        std::optional<GdsSourceSummary> Project(RecoveryInterval range,
+                                                const GdsSourceSummary& sources) const override {
+            if (const auto change = Uniform(range, sources)) return sources.Project(*change);
+            const auto tier = SingleTier(range);
+            if (!tier || !planner.candidate_views_[*tier]) return std::nullopt;
+            const auto bit = static_cast<std::uint8_t>(1 << *tier);
+            const auto eligible = Eligible(*tier, range);
+            if (!eligible) return sources;
+            std::optional<std::uint8_t> single;
+            for (std::uint8_t mask = 0; mask < 16; ++mask)
+                if (sources.counts[mask]) {
+                    if (single) {
+                        single.reset();
+                        break;
+                    }
+                    single = mask;
+                }
+            // A uniform source needs only the eligible count, including a
+            // sparse qualification pattern; no leaf walk is necessary.
+            if (single && eligible <= sources.counts[*single]) {
+                const auto changed = GdsSourceTransform{bit, 0, lower}.Apply(*single);
+                auto result = sources;
+                result.counts[*single] -= eligible;
+                result.counts[changed] += eligible;
+                return result;
+            }
+            const auto revision = Revision(*tier, range);
+            const auto cached = planner.candidate_views_[*tier]->catalogue.JointSources(range, Mode(*tier, range),
+                                                                                        sources.revision, revision);
+            if (cached) return GdsSourceSummary{*cached, sources.revision};
+            // The two Device source classes partition all eligible removals.
+            // Reuse their summaries when a logical loss first asks for both.
+            if (*tier == 0 && lower == -1) {
+                const auto mode = Mode(*tier, range);
+                std::array<std::optional<std::array<std::int64_t, 16>>, 2> parts;
+                for (std::size_t kind = 0; kind < parts.size(); ++kind) {
+                    std::int64_t possible = 0;
+                    for (std::uint8_t mask = 1; mask < 16; mask += 2)
+                        if (static_cast<std::size_t>((mask & 14) != 0) == kind) possible += sources.counts[mask];
+                    parts[kind] = possible ? planner.candidate_views_[0]->catalogue.JointSources(
+                                                 range, mode + kind + 1, sources.revision, revision)
+                                           : std::optional{sources.counts};
+                }
+                if (parts[0] && parts[1]) {
+                    auto result = sources;
+                    for (std::size_t mask = 0; mask < result.counts.size(); ++mask)
+                        result.counts[mask] = (*parts[0])[mask] + (*parts[1])[mask] - sources.counts[mask];
+                    planner.candidate_views_[0]->catalogue.RememberJointSources(range, mode, sources.revision, revision,
+                                                                                result.counts);
+                    return result;
+                }
+            }
+            return std::nullopt;
+        }
+        void Remember(RecoveryInterval range, const GdsSourceSummary& sources,
+                      const GdsSourceSummary& result) const override {
+            const auto tier = SingleTier(range);
+            if (!tier || !planner.candidate_views_[*tier]) return;
+            planner.candidate_views_[*tier]->catalogue.RememberJointSources(range, Mode(*tier, range), sources.revision,
+                                                                            Revision(*tier, range), result.counts);
+        }
+        std::optional<GdsSourceTransform> Uniform(RecoveryInterval range,
+                                                  const GdsSourceSummary& sources) const override {
+            GdsSourceTransform result{0, 0, lower};
+            for (std::size_t tier = 0; tier < 2; ++tier) {
+                const auto inside = Inside(ranges[tier], range);
+                if (!inside) return std::nullopt;
+                if (!*inside) continue;
+                const auto bit = static_cast<std::uint8_t>(1 << tier);
+                const auto present = sources.Present(bit);
+                if (!present) continue;
+                const auto eligible = Eligible(tier, range);
+                if (!eligible) continue;
+                if (eligible != present) return std::nullopt;
+                result.remove |= bit;
+            }
+            return result;
+        }
+    };
+    static void MergeRanges(std::vector<RecoveryInterval>& ranges) {
+        std::ranges::sort(ranges, {}, &RecoveryInterval::first);
+        std::size_t used = 0;
+        for (auto range : ranges) {
+            if (used && ranges[used - 1].past_end >= range.first)
+                ranges[used - 1].past_end = std::max(ranges[used - 1].past_end, range.past_end);
+            else
+                ranges[used++] = range;
+        }
+        ranges.resize(used);
     }
-
-    double LogicalRecoveryCost(DropIndex& index, std::size_t u) {
-        std::vector<RecoveryIndex::View::Change> removals;
-        for (std::size_t tier = 0; tier < 2; ++tier) {
-            if (tier == 1 && !store_.HostPool()) continue;
-            for (const auto range : (*index.paths[u])[tier])
-                index.intervals[tier].Exclusive(range, u + 1, [&](auto first, auto end) {
-                    for (auto pos = first; pos < end; ++pos)
-                        if (ComponentIdAt(index, tier, pos) != DropIndex::missing)
-                            removals.push_back(
-                                {layout_->KeyAt(pos), tier ? CacheTier::kHost : CacheTier::kDevice, false});
-                });
+    std::vector<RecoveryInterval> ExclusiveRanges(const DropIndex& index, std::size_t u, std::size_t tier,
+                                                  bool state_copies) const {
+        std::vector<RecoveryInterval> ranges;
+        for (const auto range : (*index.paths[u])[tier])
+            index.intervals[tier].Exclusive(range, u + 1,
+                                            [&](auto first, auto end) { ranges.push_back({first, end}); });
+        if (state_copies)
             for (const auto& group : store_.Groups()) {
                 if (!store_.GroupIsState(group.Id())) continue;
                 const CacheKey key{.group_id = group.Id(), .content_hash = checkpoints_.points[u].hash};
-                if (const auto pos = layout_->Position(key);
-                    pos && ComponentIdAt(index, tier, *pos) != DropIndex::missing)
-                    removals.push_back({key, tier ? CacheTier::kHost : CacheTier::kDevice, false});
+                if (const auto pos = layout_->Position(key)) ranges.push_back({*pos, *pos + 1});
             }
+        MergeRanges(ranges);
+        return ranges;
+    }
+    double ProjectedRecoveryCost(const DropIndex& index, std::size_t u, const SourceProjection& projection,
+                                 const std::vector<std::uint64_t>* prepared) const {
+        auto cpu_profile = CpuProfile(GdsProfileStage::ReferenceRecoveryCost, static_cast<int>(index.tier));
+        const auto [without, fallback] = WithoutPoint(u, index.routes, index.nearest);
+        const auto& hash = checkpoints_.points[u].hash;
+        std::vector<std::uint64_t> proposal = prepared ? *prepared : std::vector<std::uint64_t>{};
+        if (!prepared)
+            for (std::size_t tier = 0; tier < 2; ++tier) {
+                proposal.push_back(projection.ranges[tier].size());
+                for (const auto range : projection.ranges[tier]) {
+                    const auto value = candidate_views_[tier]
+                                           ? candidate_views_[tier]->Capacity(range.first, range.past_end)
+                                           : GdsCapacitySummary{};
+                    proposal.insert(proposal.end(), {range.first, range.past_end, value.revision});
+                }
+            }
+        proposal.push_back(static_cast<std::uint64_t>(projection.lower + 1));
+        const auto slot = projection.lower < 0 ? index.tier : 2 + static_cast<std::size_t>(projection.lower == 0);
+        const auto load = preview_ && preview_->Holds(hash)
+                              ? std::optional{Route(hash).load_read_cost}
+                              : work_.view.LoadCost(hash, layout_, projection, proposal, slot);
+        return load ? std::min(without, *load) : without;
+    }
+    double LogicalRecoveryCost(DropIndex& index, std::size_t u) {
+        auto cpu_profile = CpuProfile(GdsProfileStage::LogicalRecoveryCost, static_cast<int>(index.tier));
+        if (!work_.copies.empty() && !copy_relief_) {
+            std::vector<GdsCopyRelief::Entry> copies;
+            for (const auto& key : work_.copies)
+                if (const auto pos = layout_->Position(key))
+                    copies.push_back(
+                        {*pos, 1.0 / Pool(1).Packing(key.group_id), capacity_units_[1]->Weight(key.group_id)});
+            copy_relief_.emplace(layout_->Size(), std::move(copies));
         }
-        return ProjectedRecoveryCost(index, u, removals);
+        SourceProjection projection{
+            *this,
+            index,
+            {ExclusiveRanges(index, u, 0, true),
+             store_.HostPool() ? ExclusiveRanges(index, u, 1, true) : std::vector<RecoveryInterval>{}},
+            -1,
+            0};
+        return ProjectedRecoveryCost(index, u, projection, nullptr);
     }
 
     void RefreshLogicalRank(DropIndex& index, std::size_t u) {
@@ -840,15 +996,17 @@ private:
         }
         if (!checkpoints_.baseline[u] || work_.dropped.contains(u) || index.blocked.contains(u)) return;
         if (index.tier != 0 && held_[u]) return;
-        if (index.fractional_packing) index.relief[u].blocks = FractionalBlocks(index, u);
+        index.relief[u].blocks = FractionalBlocks(index, u);
         const auto relief = index.relief[u];
         if (relief.blocks <= 0) return;
         const auto [without, fallback] = WithoutPoint(u, index.routes, index.nearest);
         const double cost = LogicalRecoveryCost(index, u);
         const double stamp = index.tier == 0 ? checkpoints_.points[u].stamp : checkpoints_.points[u].host_stamp;
         index.fallback[u] = fallback;
-        index.ranks[u] = {relief.ordinary != 0, stamp + cost / relief.blocks, checkpoints_.points[u].fresh,
-                          checkpoints_.points[u].sequence, u};
+        const auto rank = work_.view.RankScore(checkpoints_.points[u].hash, index.tier,
+                                               {stamp, cost, relief.blocks, relief.ordinary != 0,
+                                                checkpoints_.points[u].fresh, checkpoints_.points[u].sequence});
+        index.ranks[u] = {std::get<0>(rank), std::get<1>(rank), std::get<2>(rank), std::get<3>(rank), u};
         index.order.Insert(u, relief.ordinary != 0, std::get<1>(*index.ranks[u]), checkpoints_.points[u].fresh,
                            checkpoints_.points[u].sequence);
     }
@@ -862,40 +1020,82 @@ private:
             batch = DeviceBatch{};
         }
         if (!index.active[u] || work_.dropped.contains(u)) return;
-        std::array<std::array<std::vector<std::size_t>, 4>, 2> classes;
-        for (const auto range : (*index.paths[u])[0])
-            index.intervals[0].Exclusive(range, u + 1, [&](auto first, auto end) {
-                for (auto pos = first; pos < end; ++pos) {
-                    const auto c = ComponentIdAt(index, 0, pos);
-                    if (c == DropIndex::missing || work_.removed[0].contains(c)) continue;
-                    const auto copy = CopyInfo(0, c);
-                    const auto kind = work_.view.HasLowerCopy(layout_->KeyAt(pos)) ? DeviceBatchKind::kBacked
-                                                                                   : DeviceBatchKind::kOther;
-                    const auto klass = static_cast<std::size_t>(copy.demoted) * 2 +
-                                       static_cast<std::size_t>(store_.GroupIsState(copy.group));
-                    classes[static_cast<std::size_t>(kind)][klass].push_back(pos);
+        const auto ranges = std::make_shared<const std::vector<RecoveryInterval>>(ExclusiveRanges(index, u, 0, false));
+        const auto sources = work_.view.Sources(layout_);
+        std::vector<std::uint64_t> signature;
+        signature.reserve(2 + ranges->size() * 6);
+        signature.push_back(ranges->size());
+        for (auto range : *ranges) {
+            if (range.past_end - range.first == 1) {
+                const auto c = ComponentIdAt(index, 0, range.first);
+                const auto value = PageRelief(index, range.first);
+                const auto backed = c != DropIndex::missing && work_.view.HasLowerCopy(layout_->KeyAt(range.first));
+                signature.insert(signature.end(),
+                                 {range.first, range.past_end, 1, static_cast<std::uint64_t>(value.units),
+                                  static_cast<std::uint64_t>(value.ordinary), backed});
+            } else {
+                const auto value = candidate_views_[0]->Capacity(range.first, range.past_end);
+                signature.insert(signature.end(),
+                                 {range.first, range.past_end, 0, value.revision, 0, sources.Revision(range)});
+            }
+        }
+        const auto relief = work_.view.DeviceBatchRelief(checkpoints_.points[u].hash, layout_, signature, [&] {
+            RecoveryIndex::DeviceRelief result{};
+            const auto& required = work_.view.RequiredRanges(checkpoints_.points[u].hash, layout_);
+            for (std::size_t kind = 0; kind < batches.size(); ++kind) {
+                SourceProjection projection{*this, index, {*ranges, {}}, kind == 0 ? 1 : 0, 0};
+                SourceProjection ordinary{*this, index, {*ranges, {}}, kind == 0 ? 1 : 0, 1};
+                for (std::size_t group = 0; group < required.size(); ++group) {
+                    std::size_t next = 0;
+                    for (auto needed : required[group]) {
+                        while (next < ranges->size() && (*ranges)[next].past_end <= needed.first) ++next;
+                        for (auto at = next; at < ranges->size() && (*ranges)[at].first < needed.past_end; ++at) {
+                            const RecoveryInterval here{std::max(needed.first, (*ranges)[at].first),
+                                                        std::min(needed.past_end, (*ranges)[at].past_end)};
+                            if (here.first >= here.past_end) continue;
+                            // State and split-window leaves already have a
+                            // catalogue identity; querying the source tree
+                            // would merge 16-bin summaries along every ancestor.
+                            if (here.past_end - here.first == 1) {
+                                const auto value = PageRelief(index, here.first);
+                                if (value.units && work_.view.HasLowerCopy(layout_->KeyAt(here.first)) == (kind == 0)) {
+                                    result[kind].units += value.units;
+                                    result[kind].ordinary += value.ordinary;
+                                }
+                                continue;
+                            }
+                            const auto before = sources.Query(here, nullptr);
+                            const auto change = projection.Uniform(here, before);
+                            const auto after = change ? before.Project(*change) : sources.Query(here, &projection);
+                            const auto removed = before.Present(1) - after.Present(1);
+                            result[kind].units += removed * capacity_units_[0]->Weight(group);
+                            const auto value = candidate_views_[0]->Capacity(here.first, here.past_end);
+                            if (value.ordinary == value.eligible)
+                                result[kind].ordinary += removed;
+                            else if (value.ordinary)
+                                result[kind].ordinary += before.Present(1) - sources.Query(here, &ordinary).Present(1);
+                        }
+                    }
                 }
-            });
+            }
+            return result;
+        });
         for (std::size_t kind = 0; kind < batches.size(); ++kind) {
             auto& batch = batches[kind];
-            for (auto klass = classes[kind].rbegin(); klass != classes[kind].rend(); ++klass)
-                batch.pages.insert(batch.pages.end(), klass->rbegin(), klass->rend());
-            if (batch.pages.empty()) continue;
-            std::vector<RecoveryIndex::View::Change> removals;
-            removals.reserve(batch.pages.size());
-            bool ordinary = false;
-            for (auto pos : batch.pages) {
-                const auto& key = layout_->KeyAt(pos);
-                ordinary |= !CopyInfo(0, ComponentIdAt(index, 0, pos)).demoted;
-                batch.relief += 1.0 / Pool(0).Packing(key.group_id);
-                removals.push_back({key, CacheTier::kDevice, false});
-            }
-            const auto cost = ProjectedRecoveryCost(index, u, removals);
-            // Explicit peer handoff relinquishes retention without write-back.
-            // Fold an entirely demoted batch into the scalar score itself.
-            const double score = ordinary ? checkpoints_.points[u].stamp + cost / batch.relief : 0;
+            batch.ranges = ranges;
+            batch.relief_units = relief[kind].units;
+            const bool ordinary = relief[kind].ordinary != 0;
+            if (!batch.relief_units) continue;
+            batch.relief = capacity_units_[0]->Blocks(batch.relief_units);
+            SourceProjection projection{*this, index, {*ranges, {}}, kind == 0 ? 1 : 0, 0};
+            const auto cost = ProjectedRecoveryCost(index, u, projection, &signature);
+            const auto rank =
+                work_.view.RankScore(checkpoints_.points[u].hash, 2 + kind,
+                                     {ordinary ? checkpoints_.points[u].stamp : 0, ordinary ? cost : 0, batch.relief,
+                                      true, checkpoints_.points[u].fresh, checkpoints_.points[u].sequence});
+            const double score = std::get<1>(rank);
             const auto id = u * 2 + kind;
-            batch.rank = {true, score, checkpoints_.points[u].fresh, checkpoints_.points[u].sequence, id};
+            batch.rank = {std::get<0>(rank), score, std::get<2>(rank), std::get<3>(rank), id};
             index.batch_order.Insert(id, true, score, checkpoints_.points[u].fresh, checkpoints_.points[u].sequence);
         }
     }
@@ -958,19 +1158,77 @@ private:
     bool ReleaseDeviceBatch(DropIndex& index, std::size_t u, DeviceBatchKind kind) {
         auto cpu_profile = CpuProfile(GdsProfileStage::ReleaseDevicePages, 0);
         std::vector<RecoveryIndex::View::Change> changes;
-        // Fits truncates the deterministic batch; it does not define its price.
         const auto& batch = index.batches[u][static_cast<std::size_t>(kind)];
-        std::size_t next = 0;
-        changes.reserve(batch.pages.size());
-        capacity_[0]->SelectUntilFits(demand_[0], [&] {
-            while (next < batch.pages.size()) {
-                const auto c = ComponentIdAt(index, 0, batch.pages[next++]);
+        const auto sources = work_.view.Sources(layout_);
+        auto shortfall = Shortfall(0);
+        std::int64_t since_check = 0;
+        SourceProjection ordinary{*this, index, {*batch.ranges, {}}, kind == DeviceBatchKind::kBacked ? 1 : 0, 1};
+        SourceProjection demoted{*this, index, {*batch.ranges, {}}, kind == DeviceBatchKind::kBacked ? 1 : 0, 2};
+        std::array<std::vector<RecoveryInterval>, 2> classified;
+        const auto& required = work_.view.RequiredRanges(checkpoints_.points[u].hash, layout_);
+        for (std::size_t group = 0; group < required.size(); ++group) {
+            auto& ranges = classified[store_.GroupIsState(group)];
+            std::size_t next = 0;
+            for (auto needed : required[group]) {
+                while (next < batch.ranges->size() && (*batch.ranges)[next].past_end <= needed.first) ++next;
+                for (auto at = next; at < batch.ranges->size() && (*batch.ranges)[at].first < needed.past_end; ++at) {
+                    const RecoveryInterval here{std::max(needed.first, (*batch.ranges)[at].first),
+                                                std::min(needed.past_end, (*batch.ranges)[at].past_end)};
+                    if (here.first < here.past_end) ranges.push_back(here);
+                }
+            }
+        }
+        MergeRanges(classified[0]);
+        // State groups name distinct required leaves. Keep their descriptors
+        // separate so the ordered cut can use their catalogue identities.
+        std::ranges::sort(classified[1], {}, &RecoveryInterval::first);
+        const auto release = [&](RecoveryInterval here) {
+            for (auto pos = here.past_end; pos > here.first && shortfall > 0;) {
+                const auto c = ComponentIdAt(index, 0, --pos);
                 if (c == DropIndex::missing) continue;
                 if (auto change = RecordRemoval(0, c)) changes.push_back(*change);
-                return true;
+                if (++since_check >= shortfall) {
+                    shortfall = Shortfall(0);
+                    since_check = 0;
+                }
             }
-            return false;
-        });
+            return shortfall > 0;
+        };
+        // Descending (demoted, State, coordinate) is the existing batch order.
+        // Required group ranges classify State without inspecting candidate
+        // pages, including interleaved groups in an appended layout.
+        for (int klass = 3; klass >= 0 && shortfall > 0; --klass)
+            for (auto it = classified[klass % 2].rbegin(); it != classified[klass % 2].rend() && shortfall > 0; ++it) {
+                if (it->past_end - it->first == 1) {
+                    const auto c = ComponentIdAt(index, 0, it->first);
+                    if (c == DropIndex::missing) continue;
+                    const auto copy = CopyInfo(0, c);
+                    if (static_cast<int>(copy.demoted) != klass / 2) continue;
+                    if (work_.view.HasLowerCopy(*copy.key) == (kind == DeviceBatchKind::kBacked)) release(*it);
+                    continue;
+                }
+                sources.VisitSelected(
+                    *it,
+                    [&](auto here, const auto& value) -> std::optional<bool> {
+                        const auto candidates = candidate_views_[0]->Capacity(here.first, here.past_end);
+                        if (!candidates.eligible) return false;
+                        const auto eligible =
+                            klass / 2 ? candidates.eligible - candidates.ordinary : candidates.ordinary;
+                        if (!eligible) return false;
+                        const auto& projection = klass / 2 ? demoted : ordinary;
+                        // Reuse the visited source node. An unresolved joint
+                        // intersection descends once through VisitSelected,
+                        // rather than restarting a query from the root.
+                        const auto projected = projection.Project(here, value);
+                        if (!projected) return std::nullopt;
+                        const auto selected = value.Present(1) - projected->Present(1);
+                        if (!selected) return false;
+                        if (selected == static_cast<std::int64_t>(here.past_end - here.first) && eligible == selected)
+                            return true;
+                        return std::nullopt;
+                    },
+                    true, release);
+            }
         if (changes.empty()) return false;
         ApplyChanges(changes);
         index.changed_routes.insert(u);
@@ -1166,15 +1424,16 @@ private:
         const bool fallback_changed = was_active != active || index.routes[u].available != state.available ||
                                       index.routes[u].load_read_cost != state.load_read_cost;
         const auto updated = CoveragePaths(u, route, active);
-        for (std::size_t t = 0; t < 2; ++t) {
-            const auto& previous = (*index.paths[u])[t];
-            const auto& next = (*updated)[t];
-            const auto keep = [](auto, auto, auto&) {};
-            Difference(previous, next,
-                       [&](auto first, auto end) { AdjustDropPath(index, t, u, {first, end}, -1, keep); });
-            Difference(next, previous,
-                       [&](auto first, auto end) { AdjustDropPath(index, t, u, {first, end}, 1, keep); });
-        }
+        if (updated != index.paths[u])
+            for (std::size_t t = 0; t < 2; ++t) {
+                const auto& previous = (*index.paths[u])[t];
+                const auto& next = (*updated)[t];
+                const auto keep = [](auto, auto, auto&) {};
+                Difference(previous, next,
+                           [&](auto first, auto end) { AdjustDropPath(index, t, u, {first, end}, -1, keep); });
+                Difference(next, previous,
+                           [&](auto first, auto end) { AdjustDropPath(index, t, u, {first, end}, 1, keep); });
+            }
         index.paths[u] = updated;
         index.active[u] = active;
         index.routes[u] = state;
@@ -1195,7 +1454,6 @@ private:
         // after the candidate view changes, even without an attached index.
         if (c != DropIndex::missing && tier == 0 && index.tier == 0) SetUnowned(index, c, false);
         if (tier == 1 && index.copies.erase(pos) && ChangeCopy(key, false)) {
-            index.copy_order.clear();
             changes.push_back({key, CacheTier::kHost, false});
         }
     }
@@ -1587,29 +1845,46 @@ private:
             const auto run = index->intervals[tier].At(pos);
             if (tier == 0 && run.users == 0) SetUnowned(*index, c, present);
             const auto sign = present ? 1 : -1;
-            UpdateDropWeight(
-                *index, pos,
-                {static_cast<double>(sign) / Pool(tier).Packing(component.group), component.demoted ? 0 : sign}, run);
+            UpdateDropWeight(*index, pos,
+                             {static_cast<double>(sign) / Pool(tier).Packing(component.group),
+                              component.demoted ? 0 : sign, sign * capacity_units_[tier]->Weight(component.group)},
+                             run);
         }
     }
     void UpdateDropCopy(const CacheKey& key, bool present) {
+        if (!copy_relief_ && layout_) {
+            std::vector<GdsCopyRelief::Entry> prior;
+            for (const auto& existing : work_.copies) {
+                if (present && existing == key) continue;
+                if (const auto pos = layout_->Position(existing))
+                    prior.push_back({*pos, 1.0 / Pool(1).Packing(existing.group_id),
+                                     capacity_units_[1]->Weight(existing.group_id)});
+            }
+            if (!present)
+                if (const auto pos = layout_->Position(key))
+                    prior.push_back(
+                        {*pos, 1.0 / Pool(1).Packing(key.group_id), capacity_units_[1]->Weight(key.group_id)});
+            copy_relief_.emplace(layout_->Size(), std::move(prior));
+        }
         if (copy_relief_)
             if (const auto position = layout_->Position(key))
-                copy_relief_->Adjust(*position, 1.0 / Pool(1).Packing(key.group_id), present ? 1 : -1);
+                copy_relief_->Adjust(*position, 1.0 / Pool(1).Packing(key.group_id), present ? 1 : -1,
+                                     capacity_units_[1]->Weight(key.group_id));
         if (!drop_indices_[0] && !drop_indices_[1]) return;
         const auto pos = layout_->Position(key);
         if (!pos) return;
         for (auto& index : drop_indices_) {
             if (!index) continue;
             if (index->tier == 0) MarkDeviceBatchOwner(*index, *pos);
-            index->copy_order.clear();
             if (present)
                 index->copies.insert(*pos);
             else
                 index->copies.erase(*pos);
             if (index->tier == 1) {
                 const auto sign = present ? 1 : -1;
-                UpdateDropWeight(*index, *pos, {static_cast<double>(sign) / Pool(1).Packing(key.group_id), sign},
+                UpdateDropWeight(*index, *pos,
+                                 {static_cast<double>(sign) / Pool(1).Packing(key.group_id), sign,
+                                  sign * capacity_units_[1]->Weight(key.group_id)},
                                  index->intervals[1].At(*pos));
             }
         }
@@ -1730,8 +2005,7 @@ private:
             const auto base = store_.RecoveryDependencies().CoverageRecord(hash);
             if (base && base->active) return base->paths;
         }
-        return std::make_shared<const GdsCoveragePaths>(
-            GdsCoveragePaths{layout_->Intervals(route.device_paths), layout_->Intervals(route.host_paths)});
+        return work_.view.CoveragePaths(hash, layout_);
     }
     void RefreshCoverage(Coverage& coverage, std::size_t unit) {
         const auto& after = Route(checkpoints_.points[unit].hash);
@@ -2056,6 +2330,7 @@ private:
     }
 
     const CacheStore& store_;
+    std::array<std::optional<GdsCapacityUnits>, 2> capacity_units_;
     GdsPlanDiagnostics* diagnostics_;
     const std::chrono::steady_clock::time_point started_;
     const AdmissionCandidateConstraints* const constraints_;
@@ -2220,14 +2495,19 @@ TieredHostAllocation PlaceOptionalHostCopies(const CacheStore& store, std::span<
         return false;
     };
     std::size_t placed = 0;
+    std::set<std::pair<std::uint32_t, std::int32_t>> rejected;
     for (std::size_t row = 0; row < groups.size(); ++row) {
+        const auto owner = std::pair{groups[row], buckets[row]};
+        if (rejected.contains(owner)) continue;
         auto& count = demand[groups[row]].blocks_by_bucket[buckets[row]];
         ++count;
         if (capacity.SelectUntilFits(demand, next)) {
             accepted[row] = true;
             ++placed;
+            rejected.clear();
         } else {
             --count;
+            rejected.insert(owner);
         }
     }
     if (placed != groups.size()) {

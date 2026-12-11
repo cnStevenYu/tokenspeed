@@ -237,6 +237,10 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
 
     # Not registered with CTest: it reports timings on stdout rather than
     # asserting, so it is built on demand and read by a human.
+    add_executable(tokenspeed_scheduler_gds_intervals_benchmark EXCLUDE_FROM_ALL tests/cpp/benchmark_gds_intervals.cpp)
+    target_link_libraries(tokenspeed_scheduler_gds_intervals_benchmark PRIVATE tokenspeed_scheduler_core)
+    target_include_directories(tokenspeed_scheduler_gds_intervals_benchmark PRIVATE csrc tests/cpp)
+
     add_executable(tokenspeed_scheduler_gds_benchmark tests/cpp/benchmark_gds_recovery.cpp)
     target_link_libraries(tokenspeed_scheduler_gds_benchmark PRIVATE tokenspeed_scheduler_core)
     target_include_directories(tokenspeed_scheduler_gds_benchmark PRIVATE csrc tests/cpp)

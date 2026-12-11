@@ -21,6 +21,7 @@
 #include "cache/coordinator/recovery_index.h"
 
 #include "cache/coordinator/gds_coverage.h"
+#include "cache/coordinator/gds_source_index.h"
 #include "cache/coordinator/gds_candidate_index.h"
 
 #include "cache/prefix/flat_pointer_index.h"
@@ -30,6 +31,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <limits>
 #include <list>
 #include <map>
@@ -41,6 +43,7 @@
 
 #include "cache/coordinator/cache_store.h"
 #include "cache/coordinator/recovery_route.h"
+#include "cache/coordinator/gds_source_index.h"
 
 namespace tokenspeed {
 namespace {
@@ -150,6 +153,24 @@ struct RecoveryIndex::Impl {
         std::vector<std::vector<std::shared_ptr<Node>>> roots;
         Entry entry;
         std::int64_t required_blocks{0};
+        std::uint64_t load_revision{};
+        bool load_dirty{};
+        std::weak_ptr<const RecoveryLayout> source_layout;
+        std::vector<std::vector<RecoveryInterval>> source_paths;
+        struct CostMemo {
+            std::vector<std::uint64_t> key;
+            std::optional<double> cost;
+            bool valid{};
+        };
+        std::array<CostMemo, 4> costs;
+        struct RankMemo {
+            std::optional<RankInput> input;
+            RankValue value{};
+        };
+        std::array<RankMemo, 4> ranks;
+        std::weak_ptr<const RecoveryLayout> relief_layout;
+        std::vector<std::uint64_t> relief_key;
+        std::optional<DeviceRelief> relief;
         bool counted{false};
         bool queued{false};
         std::uint64_t visited{0};
@@ -193,6 +214,40 @@ struct RecoveryIndex::Impl {
         }
     };
     std::set<const Node*, MirrorBefore> mirrors;
+    struct CopyIntent {
+        std::optional<std::list<CacheKey>::iterator> queued;
+        bool submitted{};
+        bool needs_copy{true};
+    };
+    std::list<CacheKey> pending_copies;
+    std::unordered_map<CacheKey, CopyIntent, CacheKeyHash> copy_intents;
+    void QueueCopy(const CacheKey& key, CopyIntent& intent) {
+        if (intent.queued || intent.submitted) return;
+        pending_copies.push_back(key);
+        intent.queued = std::prev(pending_copies.end());
+    }
+    void CopyResidency(const RecoveryResidencyEvent& event) {
+        const auto found = copy_intents.find(event.key);
+        if (found == copy_intents.end()) return;
+        auto& intent = found->second;
+        if ((event.tier == CacheTier::kDevice && !event.present) || (event.tier == CacheTier::kHost && event.present)) {
+            if (intent.queued) {
+                pending_copies.erase(*intent.queued);
+                intent.queued.reset();
+            }
+            if (event.tier == CacheTier::kDevice)
+                copy_intents.erase(found);
+            else {
+                intent.submitted = false;
+                intent.needs_copy = false;
+            }
+        } else if (event.tier == CacheTier::kHost && !event.present) {
+            // Host pressure can evict another optional copy while making this
+            // one. Record the debt, but retry only on renewed publication;
+            // immediate requeue would keep an idle scheduler copying forever.
+            intent.needs_copy = true;
+        }
+    }
     void RemoveMirror(Node& leaf) {
         if (leaf.mirror_depth >= 0) {
             mirrors.erase(&leaf);
@@ -247,6 +302,60 @@ struct RecoveryIndex::Impl {
     void ReleaseNodeSlot(std::size_t slot) {
         next_free_slot[slot] = first_free_slot;
         first_free_slot = slot;
+    }
+    std::weak_ptr<const RecoveryLayout> source_layout;
+    GdsSourceIndex source_index;
+    std::uint64_t source_revision{};
+    std::uint64_t NextSourceRevision() {
+        FatalCheck(source_revision != std::numeric_limits<std::uint64_t>::max(), "source revisions cannot overflow");
+        return ++source_revision;
+    }
+    std::vector<CacheKey> source_dirty;
+    static std::uint8_t SourceMask(const Node& leaf, const Counts& values) {
+        return static_cast<std::uint8_t>((values[kDevice] ? 1 : 0) | (values[kHost] ? 2 : 0) | (values[kDisk] ? 4 : 0) |
+                                         (leaf.pending ? 8 : 0));
+    }
+    GdsSourceIndex Sources(const std::shared_ptr<const RecoveryLayout>& current) {
+        std::vector<GdsSourceIndex::Update> changes;
+        if (source_layout.lock() != current) {
+            source_index = {};
+            source_index.Extend(current->Size());
+            changes.reserve(current->Size());
+            for (std::size_t pos = 0; pos < current->Size(); ++pos) {
+                const auto* leaf = ranges.Find({current->KeyAt(pos), 0});
+                changes.push_back({pos, leaf ? SourceMask(*leaf, leaf->counts) : std::uint8_t{0}});
+            }
+            source_layout = current;
+        } else {
+            source_index.Extend(current->Size());
+            changes.reserve(source_dirty.size());
+            for (const auto& key : source_dirty)
+                if (const auto pos = current->Position(key)) {
+                    const auto* leaf = ranges.Find({key, 0});
+                    changes.push_back({*pos, leaf ? SourceMask(*leaf, leaf->counts) : std::uint8_t{0}});
+                }
+        }
+        source_dirty.clear();
+        if (!changes.empty()) source_index.Set(std::move(changes), NextSourceRevision());
+        return source_index;
+    }
+    const std::vector<std::vector<RecoveryInterval>>& SourcePaths(
+        Record& record, const std::shared_ptr<const RecoveryLayout>& current) {
+        if (record.source_layout.lock() == current) return record.source_paths;
+        for (auto& memo : record.costs) memo.valid = false;
+        record.source_paths.clear();
+        record.source_paths.resize(record.roots.size());
+        for (std::size_t group = 0; group < record.roots.size(); ++group) {
+            std::vector<Path> paths;
+            for (const auto& root : record.roots[group]) {
+                const auto* first = root.get();
+                while (first->left) first = first->left.get();
+                paths.push_back({first->key.last, root->key.last});
+            }
+            record.source_paths[group] = current->Intervals(paths);
+        }
+        record.source_layout = current;
+        return record.source_paths;
     }
     std::weak_ptr<const RecoveryLayout> coverage_layout;
     GdsCoverageUpdates coverage_updates;
@@ -369,6 +478,7 @@ struct RecoveryIndex::Impl {
             UpdateUnions(node->counts, node->pending);
             node->leaf_position = leaves.insert(leaves.end(), node.get());
             AppendLayoutLeaf({node->key.last, node->previous});
+            source_dirty.push_back(node->key.last);
             node->listed = true;
             UpdateMirror(*node);
         }
@@ -438,6 +548,14 @@ struct RecoveryIndex::Impl {
                 total += *value;
             }
         return total;
+    }
+
+    template <typename ReadCounts>
+    static bool DeviceComplete(const Record& record, const ReadCounts& counts) {
+        for (const auto& group : record.roots)
+            for (const auto& root : group)
+                if (counts(*root)[kDevice] != root->past_end - root->first) return false;
+        return true;
     }
 
     template <typename MissingRange, typename ReadCounts>
@@ -559,6 +677,11 @@ struct RecoveryIndex::Impl {
     void Refresh(Record& record) {
         ++route_updates;
         if (record.counted) Count(record.entry, false);
+        if (record.entry.device_ready &&
+            DeviceComplete(record, [](const Node& node) -> const Counts& { return node.counts; })) {
+            Count(record.entry, true);
+            return;
+        }
         record.entry = Resolve(
             record, false,
             [&](const Node& node, auto first, auto end, auto column, bool) {
@@ -592,6 +715,7 @@ struct RecoveryIndex::Impl {
     }
 
     void Changed(Node& leaf, std::size_t column, bool present) {
+        source_dirty.push_back(leaf.key.last);
         const bool disk_loss = column == kDisk && !present;
         // One event visits each shared ancestor and affected point once, in
         // increasing range height. No work depends on unrelated checkpoints.
@@ -600,14 +724,21 @@ struct RecoveryIndex::Impl {
         std::vector<Record*> dirty;
         levels[0].push_back(&leaf);
         leaf.visited = epoch;
+        const auto load_revision = NextSourceRevision();
         for (auto& level : levels) {
             for (Node* node : level) {
                 if (node->left)
                     for (std::size_t i = 0; i < node->counts.size(); ++i)
                         node->counts[i] = node->left->counts[i] + node->right->counts[i];
                 for (Record* record : node->watchers) {
-                    if (record->visited == epoch || record->queued) continue;
+                    if (record->visited == epoch) continue;
                     record->visited = epoch;
+                    // Coalesce committed source changes until the next memo read.
+                    if (!record->load_dirty) {
+                        record->load_dirty = true;
+                        record->load_revision = load_revision;
+                    }
+                    if (record->queued) continue;
                     if (!NeedsRefresh(*record, leaf, column, present)) continue;
                     if (batch_depth && !disk_loss) {
                         if (!record->queued) {
@@ -638,12 +769,14 @@ struct RecoveryIndex::Impl {
         // Attribute Disk loss against the immediately preceding resident state.
         if (column == kDisk && !present && !queued.empty()) FlushRoutes();
         const auto previous = leaf->counts;
+        const auto previous_pending = leaf->pending;
         if (column == kHostPending)
             leaf->pending = present;
         else
             leaf->counts[column] = present;
         UpdateUnions(leaf->counts, leaf->pending);
-        if (leaf->counts != previous) {
+        if (leaf->pending != previous_pending) source_dirty.push_back(key);
+        if (leaf->counts != previous || leaf->pending != previous_pending) {
             UpdateMirror(*leaf);
             Changed(*leaf, column, present);
         }
@@ -783,8 +916,19 @@ struct RecoveryIndex::View::State {
         std::pmr::monotonic_buffer_resource storage_;
         std::deque<Page*> pages_;
     };
+    std::optional<GdsSourceIndex> sources;
+    std::weak_ptr<const RecoveryLayout> source_layout;
+    std::uint64_t source_base_revision{};
+    std::vector<CacheKey> source_leaves;
+    std::vector<CacheKey> source_dirty;
     CountSlots counts;
     std::unordered_map<ContentHash, Entry> routes;
+    std::unordered_map<ContentHash, std::uint64_t> load_revisions;
+    struct RouteDescriptor {
+        std::weak_ptr<const RecoveryLayout> layout;
+        std::shared_ptr<const GdsCoveragePaths> paths;
+    };
+    std::unordered_map<ContentHash, RouteDescriptor> descriptors;
     std::unordered_set<CacheKey, CacheKeyHash> required_device_keys;
     std::uint64_t rejection_epoch{0};
     struct CountUndo {
@@ -795,14 +939,28 @@ struct RecoveryIndex::View::State {
         ContentHash hash;
         std::optional<Entry> previous;
     };
-    enum class UndoKind : std::uint8_t { kCount, kRoute };
+    struct LoadUndo {
+        ContentHash hash;
+        std::optional<std::uint64_t> previous;
+    };
+    enum class UndoKind : std::uint8_t { kCount, kRoute, kLoad };
+    std::vector<LoadUndo> load_undo;
     std::vector<UndoKind> undo;
     std::vector<CountUndo> count_undo;
     std::vector<RouteUndo> route_undo;
     std::vector<std::size_t> transactions;
 
     explicit State(Impl& index) : index{&index} {}
-    State(const State& other) : index{other.index}, counts{other.counts}, routes{other.routes} {}
+    State(const State& other)
+        : index{other.index},
+          counts{other.counts},
+          sources{other.sources},
+          source_layout{other.source_layout},
+          source_base_revision{other.source_base_revision},
+          source_leaves{other.source_leaves},
+          source_dirty{other.source_dirty},
+          routes{other.routes},
+          load_revisions{other.load_revisions} {}
 
     tokenspeed::Counts& AcquireCounts(const Impl::Node& node, const tokenspeed::Counts& default_value) {
         return counts.Acquire(node.slot, default_value);
@@ -821,6 +979,10 @@ struct RecoveryIndex::View::State {
         const auto* found = counts.Find(node.slot);
         const auto& current = found ? *found : node.counts;
         if (current == value) return;
+        if (!node.left) {
+            source_leaves.push_back(node.key.last);
+            source_dirty.push_back(node.key.last);
+        }
         if (!transactions.empty()) {
             count_undo.push_back(CountUndo{&node, found ? std::optional{current} : std::nullopt});
             undo.push_back(UndoKind::kCount);
@@ -828,8 +990,23 @@ struct RecoveryIndex::View::State {
         AcquireCounts(node, node.counts) = value;
     }
     void Reserve(std::size_t) { routes.reserve(routes.size() + 64); }
+    void SetLoadRevision(const ContentHash& hash, std::uint64_t value) {
+        const auto previous = load_revisions.find(hash);
+        if (!transactions.empty()) {
+            load_undo.push_back(
+                {hash, previous == load_revisions.end() ? std::nullopt : std::optional{previous->second}});
+            undo.push_back(UndoKind::kLoad);
+        }
+        load_revisions.insert_or_assign(hash, value);
+    }
+    std::uint64_t LoadRevision(const Impl::Record& record) const {
+        const auto found = load_revisions.find(record.hash);
+        return found == load_revisions.end() ? record.load_revision : std::max(record.load_revision, found->second);
+    }
     void SetRoute(const ContentHash& hash, Entry value) {
         const auto previous = routes.find(hash);
+        const auto& before = previous == routes.end() ? index->records.at(hash)->entry : previous->second;
+        if (before.device_paths != value.device_paths || before.host_paths != value.host_paths) descriptors.erase(hash);
         if (!transactions.empty()) {
             route_undo.push_back(
                 RouteUndo{hash, previous == routes.end() ? std::nullopt : std::optional{previous->second}});
@@ -844,6 +1021,7 @@ struct RecoveryIndex::View::State {
         undo.clear();
         count_undo.clear();
         route_undo.clear();
+        load_undo.clear();
     }
     void Rollback(std::size_t mark) {
         while (undo.size() > mark) {
@@ -854,14 +1032,23 @@ struct RecoveryIndex::View::State {
                     AcquireCounts(*count.node, count.node->counts) = *count.previous;
                 else
                     counts.Erase(count.node->slot);
+                if (!count.node->left) source_dirty.push_back(count.node->key.last);
                 count_undo.pop_back();
-            } else {
+            } else if (change == UndoKind::kRoute) {
                 auto& route = route_undo.back();
+                descriptors.erase(route.hash);
                 if (route.previous)
                     routes.insert_or_assign(route.hash, std::move(*route.previous));
                 else
                     routes.erase(route.hash);
                 route_undo.pop_back();
+            } else {
+                const auto& load = load_undo.back();
+                if (load.previous)
+                    load_revisions.insert_or_assign(load.hash, *load.previous);
+                else
+                    load_revisions.erase(load.hash);
+                load_undo.pop_back();
             }
             undo.pop_back();
         }
@@ -965,8 +1152,17 @@ std::vector<ContentHash> RecoveryIndex::View::ApplyAndReport(std::span<const Cha
                 }
         }
     }
+    const auto load_revision = affected.empty() ? 0 : state_->index->NextSourceRevision();
     std::vector<ContentHash> changed;
     for (const auto* record : affected) {
+        // Projection prices can change even when selected route segments stay the same.
+        state_->SetLoadRevision(record->hash, load_revision);
+        // Lower-copy updates cannot change an already complete Device route.
+        // Reuse its selected segments instead of running source selection again.
+        if (At(record->hash).device_ready &&
+            Impl::DeviceComplete(
+                *record, [&](const Impl::Node& node) -> const tokenspeed::Counts& { return state_->Counts(node); }))
+            continue;
         auto route = state_->index->Resolve(
             *record, false,
             [&](const Impl::Node& node, auto first, auto end, auto column, bool copy) {
@@ -1048,6 +1244,122 @@ bool RecoveryIndex::View::HasLowerCopy(const CacheKey& key) const {
            (store.DiskPool() && store.Groups()[key.group_id].Index().Contains(*store.DiskPool(), key));
 }
 
+const std::vector<std::vector<RecoveryInterval>>& RecoveryIndex::View::RequiredRanges(
+    const ContentHash& hash, const std::shared_ptr<const RecoveryLayout>& layout) const {
+    return state_->index->SourcePaths(*state_->index->records.at(hash), layout);
+}
+std::uint64_t RecoveryIndex::View::SourceVersion(const ContentHash& hash) const {
+    auto& record = *state_->index->records.at(hash);
+    const auto revision = state_->LoadRevision(record);
+    record.load_dirty = false;
+    return revision;
+}
+GdsSourceIndex RecoveryIndex::View::Sources(const std::shared_ptr<const RecoveryLayout>& layout) const {
+    auto& state = *state_;
+    state.index->FlushRoutes();
+    const auto base = state.index->Sources(layout);
+    const auto revision = base.Revision();
+    const bool rebind =
+        !state.sources || state.source_layout.lock() != layout || state.source_base_revision != revision;
+    const auto& keys = rebind ? state.source_leaves : state.source_dirty;
+    if (rebind) {
+        state.sources = base;
+        state.source_layout = layout;
+        state.source_base_revision = revision;
+    }
+    state.sources->Extend(layout->Size());
+    std::vector<GdsSourceIndex::Update> changes;
+    changes.reserve(keys.size());
+    for (const auto& key : keys)
+        if (const auto pos = layout->Position(key)) {
+            const auto* leaf = state.index->ranges.Find({key, 0});
+            if (leaf) changes.push_back({*pos, Impl::SourceMask(*leaf, state.Counts(*leaf))});
+        }
+    if (!changes.empty()) state.sources->Set(std::move(changes), state.index->NextSourceRevision());
+    state.source_dirty.clear();
+    return *state.sources;
+}
+
+RecoveryIndex::RankValue RecoveryIndex::View::RankScore(const ContentHash& hash, std::size_t slot,
+                                                        const RankInput& input) const {
+    FatalCheck(input.blocks > 0, "a GDS rank has positive relief");
+    auto& memo = state_->index->records.at(hash)->ranks.at(slot);
+    if (memo.input && *memo.input == input) return memo.value;
+    memo.input = input;
+    memo.value = {input.ordinary, input.stamp + input.cost / input.blocks, input.fresh, input.sequence};
+    return memo.value;
+}
+
+RecoveryIndex::DeviceRelief RecoveryIndex::View::DeviceBatchRelief(const ContentHash& hash,
+                                                                   const std::shared_ptr<const RecoveryLayout>& layout,
+                                                                   std::span<const std::uint64_t> signature,
+                                                                   const std::function<DeviceRelief()>& compute) const {
+    auto& record = *state_->index->records.at(hash);
+    if (record.relief && record.relief_layout.lock() == layout && record.relief_key.size() == signature.size() &&
+        std::equal(signature.begin(), signature.end(), record.relief_key.begin()))
+        return *record.relief;
+    auto result = compute();
+    record.relief_layout = layout;
+    record.relief_key.assign(signature.begin(), signature.end());
+    record.relief = result;
+    return result;
+}
+
+std::optional<double> RecoveryIndex::View::LoadCost(const ContentHash& hash,
+                                                    const std::shared_ptr<const RecoveryLayout>& layout,
+                                                    const GdsSourceProjection& projection) const {
+    return LoadCost(hash, layout, projection, {}, 4);
+}
+std::optional<double> RecoveryIndex::View::LoadCost(const ContentHash& hash,
+                                                    const std::shared_ptr<const RecoveryLayout>& layout,
+                                                    const GdsSourceProjection& projection,
+                                                    std::span<const std::uint64_t> proposal, std::size_t slot) const {
+    auto& index = *state_->index;
+    if (!index.store.UsesGds()) throw std::logic_error("GDS read costs require the GDS policy");
+    auto& record = *index.records.at(hash);
+    const auto& paths = index.SourcePaths(record, layout);
+    const auto price_bits = [](double price) {
+        std::uint64_t bits;
+        std::memcpy(&bits, &price, sizeof(bits));
+        return bits;
+    };
+    std::vector<std::uint64_t> memo_key(proposal.begin(), proposal.end());
+    if (slot < record.costs.size()) {
+        memo_key.push_back(price_bits(index.HostReadCost(record)));
+        memo_key.push_back(state_->LoadRevision(record));
+        record.load_dirty = false;
+        for (std::size_t group = 0; group < paths.size(); ++group) {
+            if (index.store.DiskPool())
+                memo_key.push_back(price_bits(index.store.EvictionConfig().disk_block_costs.at(group)));
+        }
+        const auto& memo = record.costs[slot];
+        if (memo.valid && memo.key == memo_key) return memo.cost;
+    }
+    const auto remember = [&](std::optional<double> value) {
+        if (slot < record.costs.size()) record.costs[slot] = {std::move(memo_key), value, true};
+        return value;
+    };
+    const auto sources = Sources(layout);
+    const auto host = index.HostReadCost(record);
+    double result = 0;
+    for (std::size_t group = 0; group < paths.size(); ++group) {
+        GdsSourceSummary values;
+        for (const auto range : paths[group]) values += sources.Query(range, &projection);
+        const auto disk = index.store.DiskPool() ? index.store.EvictionConfig().disk_block_costs.at(group)
+                                                 : std::numeric_limits<double>::infinity();
+        for (std::uint8_t mask = 0; mask < 16; ++mask) {
+            const auto count = values.counts[mask];
+            if (!count || (mask & 1)) continue;
+            const bool memory = (mask & 10) && index.store.HostPool();
+            const bool stored = (mask & 4) && index.store.DiskPool();
+            if (!memory && !stored) return remember(std::nullopt);
+            const auto price = memory && stored ? std::min(host, disk) : memory ? host : disk;
+            result += static_cast<double>(count) * price;
+        }
+    }
+    return remember(result);
+}
+
 std::optional<double> RecoveryIndex::View::LoadCost(const ContentHash& hash, std::span<const Change> removals) const {
     const auto& index = *state_->index;
     if (!index.store.UsesGds()) throw std::logic_error("GDS read costs require the GDS policy");
@@ -1076,7 +1388,7 @@ std::optional<double> RecoveryIndex::View::LoadCost(const ContentHash& hash, std
         if (!required) continue;
         const auto& values = state_->Counts(*leaf);
         const auto tier = static_cast<std::size_t>(change.tier);
-        if (values[Column(change.tier)] && (change.tier != CacheTier::kHost || !leaf->pending))
+        if (values[PhysicalColumn(change.tier)] && (change.tier != CacheTier::kHost || !leaf->pending))
             removed[group][tier].push_back(leaf->first);
     }
     for (auto& group : removed)
@@ -1205,6 +1517,7 @@ void RecoveryIndex::Remove(const ContentHash& hash) noexcept {
 }
 void RecoveryIndex::Apply(const RecoveryResidencyEvent& event) {
     ProfileSpan profile_span{"RecoveryIndex::Residency"};
+    impl_->CopyResidency(event);
     impl_->Set(event.key, PhysicalColumn(event.tier), event.present);
     if (event.tier != CacheTier::kDisk) {
         auto& catalogue = *impl_->candidate_catalogues[static_cast<std::size_t>(event.tier)];
@@ -1292,6 +1605,52 @@ std::optional<GdsCoverageRecord> RecoveryIndex::CoverageRecord(const ContentHash
 }
 std::uint64_t RecoveryIndex::CoverageRebases() const {
     return impl_->coverage_rebases;
+}
+
+void RecoveryIndex::RequestHostCopy(const CacheKey& key) const {
+    if (!impl_->store.HostPool()) return;
+    const auto& index = impl_->store.Groups()[key.group_id].Index();
+    if (!index.Contains(impl_->store.DevicePool(), key)) return;
+    auto [found, inserted] = impl_->copy_intents.try_emplace(key);
+    if (!index.Contains(*impl_->store.HostPool(), key) && (inserted || found->second.needs_copy))
+        impl_->QueueCopy(key, found->second);
+}
+void RecoveryIndex::DeferHostCopy(const CacheKey& key) const {
+    const auto found = impl_->copy_intents.find(key);
+    if (found == impl_->copy_intents.end()) return;
+    found->second.submitted = false;
+    found->second.needs_copy = true;
+}
+bool RecoveryIndex::HasPendingHostCopies() const {
+    return !impl_->pending_copies.empty();
+}
+std::vector<CacheKey> RecoveryIndex::TakePendingHostCopies(std::size_t maximum) const {
+    std::vector<CacheKey> result;
+    result.reserve(std::min(maximum, impl_->pending_copies.size()));
+    while (result.size() < maximum && !impl_->pending_copies.empty()) {
+        const auto& key = impl_->pending_copies.front();
+        auto& intent = impl_->copy_intents.at(key);
+        intent.queued.reset();
+        intent.submitted = true;
+        result.push_back(key);
+        impl_->pending_copies.pop_front();
+    }
+    return result;
+}
+std::size_t RecoveryIndex::DropPendingHostCopies() const {
+    const auto count = impl_->pending_copies.size();
+    impl_->pending_copies.clear();
+    impl_->copy_intents.clear();
+    return count;
+}
+std::shared_ptr<const GdsCoveragePaths> RecoveryIndex::View::CoveragePaths(
+    const ContentHash& hash, const std::shared_ptr<const RecoveryLayout>& layout) const {
+    auto& descriptor = state_->descriptors[hash];
+    if (descriptor.layout.lock() == layout && descriptor.paths) return descriptor.paths;
+    const auto& route = At(hash);
+    descriptor = {layout, std::make_shared<const GdsCoveragePaths>(GdsCoveragePaths{
+                              layout->Intervals(route.device_paths), layout->Intervals(route.host_paths)})};
+    return descriptor.paths;
 }
 
 void RecoveryIndex::VisitDeviceMirrors(const std::function<bool(const CacheKey&)>& visit) const {

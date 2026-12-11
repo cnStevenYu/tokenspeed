@@ -28,11 +28,14 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <vector>
 
 #include "cache/core/cache_types.h"
 
 namespace tokenspeed {
+class GdsSourceIndex;
+class GdsSourceProjection;
 class CacheStore;
 class RecoveryLayout;
 class CacheBlockRef;
@@ -71,6 +74,19 @@ public:
         CacheKey last;
         bool operator==(const Path&) const = default;
     };
+    struct RankInput {
+        double stamp, cost, blocks;
+        bool ordinary, fresh;
+        std::uint64_t sequence;
+        RankInput(double stamp, double cost, double blocks, bool ordinary, bool fresh, std::uint64_t sequence)
+            : stamp{stamp}, cost{cost}, blocks{blocks}, ordinary{ordinary}, fresh{fresh}, sequence{sequence} {}
+        bool operator==(const RankInput&) const = default;
+    };
+    using RankValue = std::tuple<bool, double, bool, std::uint64_t>;
+    struct BatchRelief {
+        std::int64_t units{}, ordinary{};
+    };
+    using DeviceRelief = std::array<BatchRelief, 2>;
     struct Leaf {
         CacheKey key;
         std::optional<CacheKey> previous;
@@ -158,6 +174,28 @@ public:
         // An empty result means a required input has no legal source.
         std::optional<double> LoadCost(const ContentHash& hash, std::span<const Change> removals) const;
 
+        // Numeric source snapshots share the committed root and only update
+        // leaves changed by this view. Projections never enumerate cache keys.
+        const std::vector<std::vector<RecoveryInterval>>& RequiredRanges(
+            const ContentHash& hash, const std::shared_ptr<const RecoveryLayout>& layout) const;
+        std::uint64_t SourceVersion(const ContentHash& hash) const;
+        GdsSourceIndex Sources(const std::shared_ptr<const RecoveryLayout>& layout) const;
+        std::optional<double> LoadCost(const ContentHash& hash, const std::shared_ptr<const RecoveryLayout>& layout,
+                                       const GdsSourceProjection& projection) const;
+
+        // A resident memo is identified by exact interval/eligibility revisions.
+        // Four bounded slots cover logical Device/Host and the two Device batches.
+        std::optional<double> LoadCost(const ContentHash& hash, const std::shared_ptr<const RecoveryLayout>& layout,
+                                       const GdsSourceProjection& projection, std::span<const std::uint64_t> proposal,
+                                       std::size_t slot) const;
+        std::shared_ptr<const GdsCoveragePaths> CoveragePaths(
+            const ContentHash& hash, const std::shared_ptr<const RecoveryLayout>& layout) const;
+
+        RankValue RankScore(const ContentHash& hash, std::size_t slot, const RankInput& input) const;
+        DeviceRelief DeviceBatchRelief(const ContentHash& hash, const std::shared_ptr<const RecoveryLayout>& layout,
+                                       std::span<const std::uint64_t> signature,
+                                       const std::function<DeviceRelief()>& compute) const;
+
         // Nested trials journal only changed counts and routes. Commit keeps
         // the trial; otherwise destruction restores its exact entry state.
         // The view must outlive its trials, which retire in reverse order.
@@ -243,6 +281,13 @@ public:
     std::vector<Leaf> Leaves() const;
     bool HasLeaf(const CacheKey& key) const;
     std::shared_ptr<const RecoveryLayout> Layout(std::span<const Leaf> publication_leaves) const;
+    // Optional copy intentions hold keys only. Residency events cancel,
+    // confirm, and requeue copies without scanning the physical tiers.
+    void RequestHostCopy(const CacheKey& key) const;
+    void DeferHostCopy(const CacheKey& key) const;
+    bool HasPendingHostCopies() const;
+    std::vector<CacheKey> TakePendingHostCopies(std::size_t maximum) const;
+    std::size_t DropPendingHostCopies() const;
     // Visit same-key published Device/Host copies, deepest boundary first.
     void VisitDeviceMirrors(const std::function<bool(const CacheKey&)>& visit) const;
     // Host sources used by currently available routes containing any migrating key.

@@ -37,6 +37,7 @@
 
 #include "cache/core/cache_candidate_source.h"
 #include "cache/coordinator/gds_coverage.h"
+#include "cache/coordinator/gds_capacity_units.h"
 
 namespace tokenspeed {
 class CacheStore;
@@ -60,6 +61,13 @@ struct GdsCandidateSummary {
     std::int64_t eligible{};
     GdsCandidateId first{kNoGdsCandidate};
     GdsCandidateId unplaced{kNoGdsCandidate};
+    std::int64_t units{};
+    std::uint64_t revision{};
+};
+
+struct GdsCapacitySummary {
+    std::int64_t units{}, ordinary{}, eligible{};
+    std::uint64_t revision{};
 };
 
 // Persistent sparse binary ranges. Root growth attaches a parent to the old
@@ -79,6 +87,7 @@ public:
     void Set(std::size_t leaf, GdsCandidateSummary value);
     void SetLeaf(std::size_t leaf, GdsCandidateSummary value);
     void Flush();
+    std::uint64_t Revision(std::size_t first, std::size_t end) const;
     void Clear();
     GdsCandidateSummary Merge(GdsCandidateSummary a, GdsCandidateSummary b) const;
     const Node& At(std::size_t node) const { return nodes_[node]; }
@@ -89,6 +98,8 @@ public:
     }
 
 private:
+    std::uint64_t Revision(std::size_t node, std::uint64_t first, std::uint64_t width, std::size_t begin,
+                           std::size_t end) const;
     void Dirty(std::size_t node);
     const void* context_;
     Less less_;
@@ -140,10 +151,18 @@ public:
     void Clear();
     GdsCandidateId FirstPosition(std::size_t first, std::size_t end) const;
     GdsCandidateSummary Query(std::size_t first, std::size_t end) const;
+    GdsCapacitySummary Capacity(std::size_t first, std::size_t end) const;
     GdsCandidateSummary Total() const { return Query(0, width_); }
+    bool Modified() const { return modified_; }
+    std::uint64_t Revision(std::size_t first, std::size_t end) const;
     std::int64_t EligibleCount() const { return eligible_; }
 
 private:
+    bool modified_{false};
+    GdsCapacitySummary Capacity(std::size_t node, std::uint64_t first, std::uint64_t width, std::size_t begin,
+                                std::size_t end) const;
+    std::uint64_t Revision(std::size_t node, std::uint64_t first, std::uint64_t width, std::size_t begin,
+                           std::size_t end) const;
     class Summaries {
     public:
         Summaries() = default;
@@ -256,6 +275,7 @@ public:
     void Map(const CacheKey& key, std::optional<std::size_t> position, std::size_t layout_size,
              const RecoveryLayout* layout);
     void Flush();
+    std::uint64_t NextRevision();
     std::size_t Slots() const;
     std::size_t Size() const;
     bool CoordinateOrderEligible() const;
@@ -266,6 +286,12 @@ public:
     bool Before(GdsCandidateId a, GdsCandidateId b) const;
     std::size_t SlotLeaf(GdsCandidateId id) const;
     std::size_t PositionLeaf(GdsCandidateId id) const;
+    std::optional<std::array<std::int64_t, 16>> JointSources(RecoveryInterval range, std::size_t mode,
+                                                             std::uint64_t source_revision,
+                                                             std::uint64_t qualification_revision);
+    void RememberJointSources(RecoveryInterval range, std::size_t mode, std::uint64_t source_revision,
+                              std::uint64_t qualification_revision, const std::array<std::int64_t, 16>& counts);
+    GdsCapacitySummary CapacityInRange(std::size_t first, std::size_t end);
     const GdsCandidateRanges& BySlot() const;
     const GdsCandidateRanges& ByPosition() const;
 

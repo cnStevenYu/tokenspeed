@@ -43,6 +43,8 @@ enum class GdsProfileStage {
     GatherDeviceCandidates,
     GatherHostCandidates,
     BuildDeviceBatches,
+    FractionalBlocks,
+    LogicalRecoveryCost,
     ReferenceRecoveryCost,
     AllEligibleDeviceFits,
     ReleaseSafeDeviceCopies,

@@ -106,7 +106,7 @@ public:
     // them by default); the rest stay queued for a later drain. A candidate
     // of an ended session is dropped.
     std::vector<StoreCandidate> TakePendingStores(std::size_t max_candidates = std::numeric_limits<std::size_t>::max());
-    bool HasPendingStores() const { return !pending_stores_.empty(); }
+    bool HasPendingStores() const;
     // One Host block per (group, bucket), with free capacity assigned first
     // in input order. The shared eviction plan funds remaining rows globally;
     // failed rows and unnecessary tentative victims evict nothing. A State
@@ -216,12 +216,9 @@ public:
     // block: false then. A key the Host no longer holds is dropped already.
     bool TryEvictHostEntry(const CacheKey& key);
     // Queues a newly published Device entry for D2H Store (write-through).
-    void QueueStore(CacheKey key) { pending_stores_.push_back(StoreCandidate{.key = std::move(key)}); }
+    void QueueStore(CacheKey key);
     // Drops the queued stores no drain took (ClearDeviceCache), counting them.
-    void DropPendingStores() {
-        store_candidates_dropped_by_flush_ += pending_stores_.size();
-        pending_stores_.clear();
-    }
+    void DropPendingStores();
     // Whether there is a Host tier at all.
     bool HasPool() const { return store_.HostPool() != nullptr; }
     std::int32_t NumFreeLcmBlocks() const {

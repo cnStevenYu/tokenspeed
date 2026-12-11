@@ -41,21 +41,25 @@ public:
     struct Entry {
         std::size_t position;
         double blocks;
+        std::int64_t units{};
     };
     GdsCopyRelief(std::size_t limit, std::vector<Entry> entries) : limit_{limit}, entries_{std::move(entries)} {
         FatalCheck(limit < (std::uint64_t{1} << 63), "copy relief coordinates fit the sparse index");
         std::ranges::sort(entries_, {}, &Entry::position);
         prefix_.reserve(entries_.size() + 1);
         prefix_.push_back(0);
+        units_.push_back(0);
         for (std::size_t i = 0; i < entries_.size(); ++i) {
             const auto& entry = entries_[i];
             FatalCheck(entry.position < limit_ && std::isfinite(entry.blocks) && entry.blocks > 0,
                        "a reserved Host copy has a positive LCM weight and a layout position");
             FatalCheck(i == 0 || entries_[i - 1].position != entry.position, "reserved copies have unique positions");
             prefix_.push_back(prefix_.back() + entry.blocks);
+            units_.push_back(units_.back() + entry.units);
         }
     }
-    void Adjust(std::size_t position, double blocks, int delta) {
+    void Adjust(std::size_t position, double blocks, int delta) { Adjust(position, blocks, delta, 0); }
+    void Adjust(std::size_t position, double blocks, int delta, std::int64_t units) {
         FatalCheck(position < limit_ && std::isfinite(blocks) && blocks > 0 && (delta == 1 || delta == -1),
                    "a copy change names one weighted layout position");
         for (auto i = position + 1;;) {
@@ -64,6 +68,7 @@ public:
             if (!changes_[page]) changes_[page] = std::make_unique<Page>();
             auto& value = (*changes_[page])[i % page_size];
             value.blocks += blocks * delta;
+            value.units += units * delta;
             value.ordinary += delta;
             const auto step = i & (~i + 1);
             if (step > limit_ - i) break;
@@ -79,10 +84,14 @@ public:
         auto value = Changes(end);
         value -= Changes(first);
         value.blocks += prefix_[past - entries_.begin()] - prefix_[begin - entries_.begin()];
+        value.units += units_[past - entries_.begin()] - units_[begin - entries_.begin()];
         value.ordinary += static_cast<std::int64_t>(past - begin);
         FatalCheck(value.ordinary >= 0, "copy reservations and cancellations remain balanced");
         // Empty ranges have no weight even after non-binary additions and cancellations.
-        if (value.ordinary == 0) value.blocks = 0;
+        if (value.ordinary == 0) {
+            value.blocks = 0;
+            value.units = 0;
+        }
         return value;
     }
 
@@ -98,6 +107,7 @@ private:
     std::size_t limit_;
     std::vector<Entry> entries_;
     std::vector<double> prefix_;
+    std::vector<std::int64_t> units_;
     static constexpr std::size_t page_size = 64;
     using Page = std::array<DropRelief, page_size>;
     std::deque<std::unique_ptr<Page>> changes_;

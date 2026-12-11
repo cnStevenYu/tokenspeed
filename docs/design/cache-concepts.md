@@ -3995,9 +3995,9 @@ same-epoch metadata updates. Unowned Device and free Host selection keep one
 minimum per unused route interval, rather than enumerating every free copy.
 Host mirror and optional placement share this cursor and skip protected
 dependency intervals without loading complete eviction epochs.
-These summaries describe physical qualification, not a persistent GDS score
-order: fixed-batch construction and logical survivor selection remain owned
-by the attempt.
+These summaries describe physical qualification. Source presence and bounded
+projected load-cost memos also persist with the recovery registrations; score
+ordering and survivor selection remain owned by the attempt.
 
 Recovery registrations own stable, nonzero coverage owner IDs. The resident
 index maintains the count and XOR of users of each selected Device and Host
@@ -4048,7 +4048,8 @@ and preservation demand retain the full ownership checks.
 Device pressure ranks at most two fixed batches per recovery point: eligible
 exclusive Device copies with a legal Host, Disk or reserved Host alternative,
 and the remaining eligible exclusive copies. Both use one plan-local score
-order. A batch is priced in full before selection; its actual release stops
+order. A batch retains interval descriptors rather than a per-page action array.
+It is priced in full before selection; its actual release stops
 at `Fits`, within that batch. A batch's score is a retention priority, not an
 exact price or bound for the shorter cut. Unowned Device copies enter the
 same order at zero cost. Shared copies retain the joint capacity recovery.
@@ -4084,7 +4085,13 @@ Source feasibility is separate from price; pending requires a reserved
 promise. Read-only projections do not mutate residency or acquire references.
 Logical loss prices its own two-tier removals, independently of a failed
 migration. Relief counts exclusive eligible slots in tier t,
-weighted by `1 / packing(group)`; cancelling proposed Host copies also
+weighted by `1 / packing(group)`. Capacity uses checked integer units with
+one LCM block equal to the least common multiple of the tiers' group packings;
+each slot contributes `scale / packing(group)`. Convert only the final relief
+to double, so non-power-of-two packing needs no page sorting. This preserves
+mathematical weights and nested cancellation, while deliberately replacing the
+old order-dependent floating-point accumulation and its bitwise tie cases.
+Cancelling proposed Host copies also
 relieves Host demand. Group/bucket `Fits` remains authoritative. State copies
 identify a logical point, but its KV stays when another survivor needs it.
 
@@ -4112,6 +4119,13 @@ releases, reserved copies and logical losses therefore have separate counts.
 
 Write-through publication uses optional Host admission: free or safely
 reclaimable copies only. Skipping a replica preserves Device publication.
+The optional-copy intention set follows Device/Host residency changes:
+publication deduplicates keys, Host confirmation removes queued work, Host
+removal records copy debt, and Device removal cancels intentions. A new
+publication reactivates debt; Host eviction alone must not requeue immediately,
+since optional copies would otherwise evict and recreate one another forever. Draining
+marks a key submitted until confirmation; unallocated proposals retain the
+existing best-effort disposition. Intentions own keys, never physical refs.
 Sources stay pinned until ACK; pending copies cannot supply Device capacity.
 After ACK, Device duplicate removal can use the legal Host route. This mode
 does not implicitly enable eviction write-back. Host-only allocation also
@@ -4257,6 +4271,43 @@ next coverage reconciliation.
 
 Host reservations have a sorted weighted position summary plus sparse changes.
 Range relief must not scan the entire reservation set for every coverage run.
+Required-source ranges carry a persistent 16-bin Device/Host/Disk/guaranteed
+promise histogram. Interval deletions and migrations transform that histogram,
+including tier intersections; State, window, sink and tail requirements come
+from the registered range DAG. Scoring constructs no per-page removal arrays.
+Device batch relief shares a bounded per-record memo for both source classes.
+Its source version covers only the action ranges: changes in shared required
+history invalidate projected load cost but do not discard unchanged batch relief.
+Cost, relief and numeric rank values persist with the recovery registrations.
+The attempt attaches those keys to its current point IDs; the lightweight order
+container and lineage still initialize over the recovery-point count.
+Cost and relief memos compare exact proposal boundaries, candidate qualification,
+source versions and prices. The recovery DAG invalidates only the affected
+owners' load-cost versions, including source changes that preserve the selected
+route. Committed changes coalesce until a memo read; trials journal their versions
+with counts and routes so nested rollback invalidates trial prices correctly.
+Revision-only reads do not build source histograms. Mixed source/qualification
+intersections retain per-node summaries keyed by source and qualification
+versions. Uniform sources use eligible counts directly; mixed nodes refresh
+only changed descendants after their first population. Logical Device deletion
+can reuse its backed/unbacked partition summaries. Batch relief projects the
+same view over cached per-group required ranges, preserving packing weights
+and ordinary counts without enumerating candidate pages. Single-leaf ranges read the
+candidate identity directly. Route descriptors are reused when selected segments
+stay the same; lower-tier updates reuse a complete Device route directly.
+Initial population, coordinate rebases and the first mixed intersection query
+can still touch the full affected range. Subsequent reads reuse its numeric
+summary; a changed source or qualification version refreshes affected descendants.
+
+Capacity summaries persist by interval. Qualification revisions change with
+eligibility, demotion and coordinates; access-order updates still refresh minima
+without invalidating capacity. Numeric range queries merge counts and units
+without comparing candidate minima. A changed root checks only the interval revision
+before rebuilding its capacity. Request protection and trials compare sparse
+view revisions with the committed summary. Actual Device cuts intersect their
+descriptors with required group ranges to classify State before ordered traversal;
+they do not infer a group's kind from an interval's endpoint keys.
+
 Candidate views combine pending leaf changes before their next query, updating
 each affected ancestor once; free frontiers refresh once per changed interval.
 Removal undo batches never cross a nested trial's checkpoint.

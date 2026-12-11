@@ -133,14 +133,17 @@ private:
 struct DropRelief {
     double blocks{};
     std::int64_t ordinary{};
+    std::int64_t units{};
     DropRelief& operator+=(DropRelief other) {
         blocks += other.blocks;
         ordinary += other.ordinary;
+        units += other.units;
         return *this;
     }
     DropRelief& operator-=(DropRelief other) {
         blocks -= other.blocks;
         ordinary -= other.ordinary;
+        units -= other.units;
         return *this;
     }
 };

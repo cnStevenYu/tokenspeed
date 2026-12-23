@@ -43,7 +43,7 @@ namespace tokenspeed {
 struct CheckpointUseEvent {
     enum class Cause { kAcquire, kPeerUse, kLastRelease };
     ContentHash hash;
-    Cause cause;
+    Cause cause{Cause::kAcquire};
 };
 
 // State checkpoints ordered by token prefix, including checkpoints inside a

@@ -94,10 +94,9 @@ private:
     void release() noexcept;
     std::uint32_t useCount() const noexcept { return strong_count_.load(std::memory_order_acquire); }
     bool hasPinnedCounters() const noexcept {
-        return pinned_counter_ != nullptr || secondary_pinned_counter_ != nullptr ||
-               tertiary_pinned_counter_ != nullptr;
+        return pinned_counter_ != nullptr || secondary_pinned_counter_ != nullptr;
     }
-    void bindPinnedCounters(std::int32_t* primary, std::int32_t* secondary, std::int32_t* tertiary) noexcept;
+    void bindPinnedCounters(std::int32_t* primary, std::int32_t* secondary) noexcept;
     void unbindPinnedCounters() noexcept;
 
     CacheBlock& object() noexcept { return object_; }
@@ -111,7 +110,6 @@ private:
     // on 2 -> 1. A CacheBlock belongs to at most one PrefixCacheIndex entry at a time.
     std::int32_t* pinned_counter_{nullptr};
     std::int32_t* secondary_pinned_counter_{nullptr};
-    std::int32_t* tertiary_pinned_counter_{nullptr};
 };
 
 }  // namespace internal_cache_block_ref
@@ -216,8 +214,7 @@ public:
     CacheBlockPinnedCounterBinding& operator=(const CacheBlockPinnedCounterBinding&) = delete;
     ~CacheBlockPinnedCounterBinding() noexcept { Reset(); }
 
-    void Bind(const CacheBlockRef& block, std::int32_t* primary, std::int32_t* secondary = nullptr,
-              std::int32_t* tertiary = nullptr) noexcept;
+    void Bind(const CacheBlockRef& block, std::int32_t* primary, std::int32_t* secondary = nullptr) noexcept;
     void Reset() noexcept;
 
 private:
